@@ -61,6 +61,7 @@ import numpy as np
 
 from datetime import datetime, timedelta
 import re
+import hashlib
 
 
 # Mapping of original variable names to LaTeX-style labels
@@ -3434,27 +3435,403 @@ def weighted_var_eros_height_change(var_start, var_heightchange, mass_before, m_
     return x_valid, rho, rho_lo, rho_hi
 
 
-def open_all_shower_data(input_dirfile, output_dir_show, shower_name="", radiance_plot_flag=False, plot_correl_flag=False):
+
+# ============================================================================
+# OPTIONAL GOOD-WAKE EVENT FILTER
+# ============================================================================
+def _clean_wake_event_id(value):
+    """Normalize an event ID for matching against Dynesty base names."""
+    value = str(value).strip()
+    if value.endswith("_combined"):
+        value = value[:-len("_combined")]
+    return value
+
+
+def load_wake_event_filter_csv(csv_path):
+    """Read the accepted wake-event names from the selection CSV.
+
+    The preferred column name is ``Event``. If it is absent, the first column
+    is used so the function also works with a one-column hand-edited file.
+    Empty/duplicate entries are removed while preserving input order.
+    """
+    if csv_path is None or str(csv_path).strip() == "":
+        return []
+
+    csv_path = os.path.abspath(os.path.expanduser(str(csv_path)))
+    if not os.path.isfile(csv_path):
+        raise FileNotFoundError(f"Wake-filter CSV not found: {csv_path}")
+
+    df = pd.read_csv(csv_path)
+    if df.shape[1] == 0:
+        raise RuntimeError(f"Wake-filter CSV has no columns: {csv_path}")
+
+    col = "Event" if "Event" in df.columns else df.columns[0]
+    names = []
+    seen = set()
+    for value in df[col].dropna().tolist():
+        name = _clean_wake_event_id(value)
+        if not name or name.lower() == "nan" or name in seen:
+            continue
+        names.append(name)
+        seen.add(name)
+
+    if not names:
+        raise RuntimeError(f"Wake-filter CSV contains no usable event names: {csv_path}")
+
+    print(f"Loaded {len(names)} accepted wake events from: {csv_path}")
+    return names
+
+
+def _resolve_wake_filter_names(requested_names, available_names, tolerance_s=2):
+    """Match requested wake IDs to available model IDs (exact first, then time tolerance)."""
+    requested = [_clean_wake_event_id(x) for x in requested_names]
+    available_original = [str(x).strip() for x in available_names]
+    available_clean = [_clean_wake_event_id(x) for x in available_original]
+
+    clean_to_original = {}
+    for original, clean in zip(available_original, available_clean):
+        clean_to_original.setdefault(clean, original)
+
+    matched_original = []
+    matched_clean = set()
+    missing = []
+    approximate = []
+
+    for target in requested:
+        matched = target if target in clean_to_original else None
+        if matched is None:
+            try:
+                matched = find_close_in_list(
+                    target,
+                    available_clean,
+                    tol_seconds=int(tolerance_s),
+                )
+            except Exception:
+                matched = None
+
+        if matched is None:
+            missing.append(target)
+            continue
+
+        original = clean_to_original[matched]
+        if matched != target:
+            try:
+                dt_s = abs(
+                    (_normalize_code_to_dt(matched) - _normalize_code_to_dt(target)).total_seconds()
+                )
+            except Exception:
+                dt_s = np.nan
+            approximate.append((target, matched, dt_s))
+
+        if matched not in matched_clean:
+            matched_original.append(original)
+            matched_clean.add(matched)
+
+    return matched_original, missing, approximate
+
+
+def _wake_filter_cache_filename(requested_names):
+    """Stable cache name that changes whenever the accepted-event list changes."""
+    canonical = "\n".join(sorted(_clean_wake_event_id(x) for x in requested_names))
+    digest = hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:10]
+    return f"shower_distrb_plot_data_good_wake_{digest}.pkl"
+
+
+# Tuple indices of the backup quantities which are stored globally at the
+# POSTERIOR-SAMPLE level rather than as one item per meteor.
+_WAKE_SAMPLE_LEVEL_BACKUP_INDICES = tuple(range(17, 26))
+
+
+def _flatten_cached_backup(obj):
+    """Return a cached posterior-backup quantity as one 1-D object array."""
+    if isinstance(obj, np.ndarray) and obj.ndim == 1:
+        return obj
+
+    pieces = []
+    try:
+        iterable = list(obj)
+    except TypeError:
+        return np.asarray([obj], dtype=object).ravel()
+
+    for value in iterable:
+        arr = np.asarray(value, dtype=object).ravel()
+        pieces.append(arr)
+
+    if not pieces:
+        return np.asarray([], dtype=object)
+    return np.concatenate(pieces)
+
+
+def _validate_wake_filtered_cache(data_tuple, verbose=True):
+    """Check that event and posterior-sample arrays in a cache are aligned."""
+    try:
+        all_names = list(data_tuple[7])
+        all_weights = list(data_tuple[9])
+    except Exception as exc:
+        if verbose:
+            print(f"Wake-cache validation failed while reading event arrays: {exc}")
+        return False
+
+    if len(all_names) != len(all_weights):
+        if verbose:
+            print(
+                "Wake-cache validation failed: "
+                f"{len(all_names)} names but {len(all_weights)} posterior-weight arrays."
+            )
+        return False
+
+    expected_samples = int(sum(len(np.asarray(w).ravel()) for w in all_weights))
+
+    for idx in _WAKE_SAMPLE_LEVEL_BACKUP_INDICES:
+        flat = _flatten_cached_backup(data_tuple[idx])
+        if len(flat) != expected_samples:
+            if verbose:
+                print(
+                    "Wake-cache validation failed: sample-level tuple index "
+                    f"{idx} has {len(flat)} values but the retained events have "
+                    f"{expected_samples} posterior samples."
+                )
+            return False
+
+    return True
+
+
+def _filter_loaded_shower_data(data_tuple, requested_names, tolerance_s=2):
+    """Subset a full-sample cached tuple to the accepted wake events.
+
+    Event-level quantities are filtered by meteor index.  The nine ``*_backup``
+    quantities are different: in the cache they are flattened sample-by-sample
+    across every meteor.  Those arrays must therefore be split using the ORIGINAL
+    posterior-weight lengths before selecting the requested meteors.
+    """
+    data = list(data_tuple)
+    all_names = list(data[7])
+    original_weights = list(data[9])
+    n_events = len(all_names)
+
+    if len(original_weights) != n_events:
+        raise RuntimeError(
+            "Cannot wake-filter cached data: all_names and all_weights are not "
+            f"event-aligned ({n_events} names vs {len(original_weights)} weights)."
+        )
+
+    matched_original, missing, approximate = _resolve_wake_filter_names(
+        requested_names, all_names, tolerance_s=tolerance_s
+    )
+
+    matched_clean = {_clean_wake_event_id(x) for x in matched_original}
+    keep_idx = [
+        i for i, name in enumerate(all_names)
+        if _clean_wake_event_id(name) in matched_clean
+    ]
+
+    if not keep_idx:
+        raise RuntimeError(
+            "Wake filter matched zero events in the cached dataset. "
+            "Check the CSV event names and timestamp format."
+        )
+
+    # Build the posterior-sample boundaries BEFORE filtering all_weights.
+    event_counts = np.asarray(
+        [len(np.asarray(w).ravel()) for w in original_weights], dtype=int
+    )
+    sample_starts = np.concatenate(([0], np.cumsum(event_counts)))
+    total_samples = int(sample_starts[-1])
+
+    # Dictionaries keyed by event name.
+    for idx in (2, 3, 4, 5, 6):
+        d = data[idx]
+        if isinstance(d, dict):
+            data[idx] = {
+                key: value for key, value in d.items()
+                if _clean_wake_event_id(key) in matched_clean
+            }
+
+    # First filter the sample-level backup arrays using the ORIGINAL event
+    # posterior boundaries.  This is the critical step that was missing before.
+    for idx in _WAKE_SAMPLE_LEVEL_BACKUP_INDICES:
+        flat = _flatten_cached_backup(data[idx])
+        if len(flat) != total_samples:
+            raise RuntimeError(
+                "Cannot wake-filter the full cache because posterior backup tuple "
+                f"index {idx} contains {len(flat)} samples, while all_weights "
+                f"defines {total_samples}. Rebuild the full shower cache once."
+            )
+
+        kept_pieces = [
+            flat[sample_starts[i]:sample_starts[i + 1]]
+            for i in keep_idx
+        ]
+        data[idx] = (
+            np.concatenate(kept_pieces)
+            if kept_pieces
+            else np.asarray([], dtype=object)
+        )
+
+    # Event-aligned quantities.  Do NOT touch the flattened backup indices again.
+    for idx in range(7, 27):
+        if idx in _WAKE_SAMPLE_LEVEL_BACKUP_INDICES:
+            continue
+
+        obj = data[idx]
+        if idx == 7:
+            data[idx] = [all_names[i] for i in keep_idx]
+            continue
+
+        try:
+            if len(obj) != n_events:
+                continue
+        except TypeError:
+            continue
+
+        if isinstance(obj, np.ndarray):
+            data[idx] = obj[np.asarray(keep_idx, dtype=int)]
+        else:
+            data[idx] = [obj[i] for i in keep_idx]
+
+    data[1] = len(keep_idx)  # num_meteors
+
+    if not _validate_wake_filtered_cache(tuple(data), verbose=True):
+        raise RuntimeError(
+            "Internal wake-filter cache alignment check failed after filtering."
+        )
+
+    retained_samples = int(
+        sum(len(np.asarray(data[9][i]).ravel()) for i in range(len(data[9])))
+    )
+    print(
+        f"Wake filter retained {len(keep_idx)}/{n_events} cached model events "
+        f"and {retained_samples}/{total_samples} posterior samples "
+        f"({len(missing)} requested CSV names not found)."
+    )
+    if approximate:
+        print("Wake-filter timestamp matches within tolerance:")
+        for requested, matched, dt_s in approximate:
+            print(f"  {requested} -> {matched} (|dt|={dt_s:g} s)")
+    if missing:
+        print("Wake-filter CSV names not found in model dataset:")
+        for name in missing:
+            print(f"  {name}")
+
+    return tuple(data), missing, approximate
+
+
+def open_all_shower_data(input_dirfile, output_dir_show, shower_name="", radiance_plot_flag=False, plot_correl_flag=False, wake_filter_csv=None, wake_filter_tolerance_s=2):
     """
     Function to plot the distribution of the parameters from the dynesty files and save them as a table in LaTeX format.
     """
 
-    # check if in input_dir there is shower_distrb_plot_data.pkl
-    if os.path.exists(input_dirfile + os.sep + "shower_distrb_plot_data.pkl"):
-        print("Found shower_distrb_plot_data.pkl, loading data...")
-        # load the pickle data
-        (variables, num_meteors, file_radiance_rho_dict, file_radiance_rho_dict_helio, file_rho_jd_dict, file_obs_data_dict, file_phys_data_dict, all_names, all_samples, all_weights, rho_corrected, eta_corrected, sigma_corrected, tau_corrected, mm_size_corrected, mass_distr, kinetic_energy_all, energy_per_cs_before_erosion_backup, energy_per_mass_before_erosion_backup, erosion_beg_vel_backup, erosion_beg_mass_backup, erosion_beg_dyn_press_backup, mass_at_erosion_change_backup, dyn_press_at_erosion_change_backup, main_mass_exhaustion_ht_backup, main_bottom_ht_backup, kc_all)=load_shower_distrb_plot_data(input_dirfile + os.sep + "shower_distrb_plot_data.pkl")
+    requested_wake_names = load_wake_event_filter_csv(wake_filter_csv) if wake_filter_csv else []
+    wake_filter_active = bool(requested_wake_names)
+
+    full_cache_path = os.path.join(input_dirfile, "shower_distrb_plot_data.pkl")
+    if wake_filter_active:
+        cache_path = os.path.join(
+            input_dirfile,
+            _wake_filter_cache_filename(requested_wake_names),
+        )
+    else:
+        cache_path = full_cache_path
+
+    if os.path.exists(cache_path):
+        print(f"Found cached shower-distribution data: {cache_path}")
+        data_tuple = load_shower_distrb_plot_data(cache_path)
+
+        # Older wake-filtered caches (created before the sample-level fix) can
+        # contain only the selected event names/weights but still carry backup
+        # arrays from the full meteor sample.  Detect that condition here and
+        # rebuild automatically from the full cache instead of failing later in
+        # shower_distrb_plot().
+        if wake_filter_active and not _validate_wake_filtered_cache(data_tuple, verbose=True):
+            if os.path.abspath(cache_path) == os.path.abspath(full_cache_path):
+                raise RuntimeError(
+                    "The full shower cache itself is not posterior-sample aligned. "
+                    "Delete/rebuild shower_distrb_plot_data.pkl once."
+                )
+            if not os.path.exists(full_cache_path):
+                raise RuntimeError(
+                    "The existing wake-filtered cache is stale/misaligned and no "
+                    "full-sample cache is available to rebuild it. Delete the "
+                    "filtered cache and rerun once from the Dynesty files."
+                )
+
+            print(
+                "Existing wake-filtered cache is stale/misaligned; rebuilding it "
+                "from the full-sample cache..."
+            )
+            full_data = load_shower_distrb_plot_data(full_cache_path)
+            data_tuple, _, _ = _filter_loaded_shower_data(
+                full_data,
+                requested_wake_names,
+                tolerance_s=wake_filter_tolerance_s,
+            )
+            with open(cache_path, "wb") as f:
+                pickle.dump(data_tuple, f)
+            print(f"Replaced wake-filtered cache with aligned data: {cache_path}")
+
+        (variables, num_meteors, file_radiance_rho_dict, file_radiance_rho_dict_helio, file_rho_jd_dict, file_obs_data_dict, file_phys_data_dict, all_names, all_samples, all_weights, rho_corrected, eta_corrected, sigma_corrected, tau_corrected, mm_size_corrected, mass_distr, kinetic_energy_all, energy_per_cs_before_erosion_backup, energy_per_mass_before_erosion_backup, erosion_beg_vel_backup, erosion_beg_mass_backup, erosion_beg_dyn_press_backup, mass_at_erosion_change_backup, dyn_press_at_erosion_change_backup, main_mass_exhaustion_ht_backup, main_bottom_ht_backup, kc_all) = data_tuple
+
+    elif wake_filter_active and os.path.exists(full_cache_path):
+        # Fastest path for an already processed full sample: load once, subset by
+        # accepted wake IDs, and save a separate filtered cache.
+        print(f"Found full-sample cache; creating wake-filtered cache from: {full_cache_path}")
+        full_data = load_shower_distrb_plot_data(full_cache_path)
+        filtered_data, _, _ = _filter_loaded_shower_data(
+            full_data,
+            requested_wake_names,
+            tolerance_s=wake_filter_tolerance_s,
+        )
+        with open(cache_path, "wb") as f:
+            pickle.dump(filtered_data, f)
+        print(f"Saved wake-filtered cache to: {cache_path}")
+        (variables, num_meteors, file_radiance_rho_dict, file_radiance_rho_dict_helio, file_rho_jd_dict, file_obs_data_dict, file_phys_data_dict, all_names, all_samples, all_weights, rho_corrected, eta_corrected, sigma_corrected, tau_corrected, mm_size_corrected, mass_distr, kinetic_energy_all, energy_per_cs_before_erosion_backup, energy_per_mass_before_erosion_backup, erosion_beg_vel_backup, erosion_beg_mass_backup, erosion_beg_dyn_press_backup, mass_at_erosion_change_backup, dyn_press_at_erosion_change_backup, main_mass_exhaustion_ht_backup, main_bottom_ht_backup, kc_all) = filtered_data
 
     else:
 
         # Use the class to find .dynesty, load prior, and decide output folders
         finder = autoSetupDynestyFiles(input_dir_or_file=input_dirfile,prior_file="",resume=True,output_dir=input_dirfile,use_all_cameras=False,pick_position=0)
 
+        finder_entries = list(zip(
+            finder.base_names,
+            finder.input_folder_file,
+            finder.priors,
+            finder.output_folders,
+        ))
+
+        if wake_filter_active:
+            matched_original, missing_wake_names, approximate_wake_matches = _resolve_wake_filter_names(
+                requested_wake_names,
+                finder.base_names,
+                tolerance_s=wake_filter_tolerance_s,
+            )
+            matched_clean = {_clean_wake_event_id(x) for x in matched_original}
+            finder_entries = [
+                entry for entry in finder_entries
+                if _clean_wake_event_id(entry[0]) in matched_clean
+            ]
+            if not finder_entries:
+                raise RuntimeError(
+                    "Wake filter matched zero Dynesty events. Check the CSV names "
+                    "and --wake_filter_tolerance."
+                )
+            print(
+                f"Wake filter: processing only {len(finder_entries)}/{len(finder.base_names)} "
+                "Dynesty events."
+            )
+            if approximate_wake_matches:
+                print("Wake-filter timestamp matches within tolerance:")
+                for requested, matched, dt_s in approximate_wake_matches:
+                    print(f"  {requested} -> {matched} (|dt|={dt_s:g} s)")
+            if missing_wake_names:
+                print("Wake-filter CSV names not found in Dynesty dataset:")
+                for name in missing_wake_names:
+                    print(f"  {name}")
+
         all_label_sets = []  # List to store sets of labels for each file
         variables = []  # List to store distributions for each file
         run_parameters = {}  # Resolved metadata keyed by checkpoint path
-        num_meteors = len(finder.base_names)  # Number of meteors
-        for i, (base_name, dynesty_info, prior_path, out_folder) in enumerate(zip(finder.base_names,finder.input_folder_file,finder.priors,finder.output_folders)):
+        num_meteors = len(finder_entries)  # Number of meteors in this run
+        for i, (base_name, dynesty_info, prior_path, out_folder) in enumerate(finder_entries):
             dynesty_file, pickle_file, bounds, flags_dict, fixed_values = dynesty_info
             obs_data = finder.obsInstance(base_name)
             obs_data.file_name = pickle_file # update the file name in the observation data object
@@ -3551,10 +3928,10 @@ def open_all_shower_data(input_dirfile, output_dir_show, shower_name="", radianc
         # use the Logger class to redirect the print to a file 
         sys.stdout = Logger(output_dir_show,"log_shower_distrb_plot.txt")
 
-        for i, (base_name, dynesty_info, prior_path, out_folder) in enumerate(zip(finder.base_names, finder.input_folder_file, finder.priors, finder.output_folders)):
+        for i, (base_name, dynesty_info, prior_path, out_folder) in enumerate(finder_entries):
             dynesty_file, pickle_file, bounds, flags_dict, fixed_values = dynesty_info
             print('\n', base_name)
-            print(f"Processed {i+1} out of {len(finder.base_names)}")
+            print(f"Processed {i+1} out of {len(finder_entries)}")
             obs_data = finder.obsInstance(base_name)
             obs_data.file_name = pickle_file  # update the file name in the observation data object
             dsampler = dynesty.DynamicNestedSampler.restore(dynesty_file)
@@ -4207,10 +4584,10 @@ def open_all_shower_data(input_dirfile, output_dir_show, shower_name="", radianc
 
         print(f"Saved LaTeX table to: {out_tex}")
 
-        # save all in a pickle file in cml_args.input_dir : variables, num_meteors, file_radiance_rho_dict, file_radiance_rho_dict_helio, file_rho_jd_dict, file_obs_data_dict, file_phys_data_dict, all_names, all_samples, all_weights, rho_corrected, eta_corrected, sigma_corrected, tau_corrected, mm_size_corrected, mass_distr
-        with open(input_dirfile + os.sep + "shower_distrb_plot_data.pkl", "wb") as f:
+        # Save either the full cache or a separate cache for this wake-selected list.
+        with open(cache_path, "wb") as f:
             pickle.dump((variables, num_meteors, file_radiance_rho_dict, file_radiance_rho_dict_helio, file_rho_jd_dict, file_obs_data_dict, file_phys_data_dict, all_names, all_samples, all_weights, rho_corrected, eta_corrected, sigma_corrected, tau_corrected, mm_size_corrected, mass_distr, kinetic_energy_all, energy_per_cs_before_erosion_backup, energy_per_mass_before_erosion_backup, erosion_beg_vel_backup, erosion_beg_mass_backup, erosion_beg_dyn_press_backup, mass_at_erosion_change_backup, dyn_press_at_erosion_change_backup, main_mass_exhaustion_ht_backup, main_bottom_ht_backup, kc_all), f)
-        print(f"Saved shower distrb plot data to: {input_dirfile + os.sep + 'shower_distrb_plot_data.pkl'}")
+        print(f"Saved shower distrb plot data to: {cache_path}")
 
     return (variables, num_meteors, file_radiance_rho_dict, file_radiance_rho_dict_helio, file_rho_jd_dict, file_obs_data_dict, file_phys_data_dict, all_names, all_samples, all_weights, rho_corrected, eta_corrected, sigma_corrected, tau_corrected, mm_size_corrected, mass_distr, kinetic_energy_all, energy_per_cs_before_erosion_backup, energy_per_mass_before_erosion_backup, erosion_beg_vel_backup, erosion_beg_mass_backup, erosion_beg_dyn_press_backup, mass_at_erosion_change_backup, dyn_press_at_erosion_change_backup, main_mass_exhaustion_ht_backup, main_bottom_ht_backup, kc_all) # erosion_energy_per_unit_cross_section_corrected, erosion_energy_per_unit_mass_corrected, erosion_energy_per_unit_cross_section_end_corrected, erosion_energy_per_unit_mass_end_corrected
 
@@ -4219,7 +4596,7 @@ def load_shower_distrb_plot_data(input_dirfile):
     # load all from a pickle file in cml_args.input_dir : variables, num_meteors, file_radiance_rho_dict, file_radiance_rho_dict_helio, file_rho_jd_dict, file_obs_data_dict, file_phys_data_dict, all_names, all_samples, all_weights, rho_corrected, eta_corrected, sigma_corrected, tau_corrected, mm_size_corrected, mass_distr
     with open(input_dirfile, "rb") as f:
         (variables, num_meteors, file_radiance_rho_dict, file_radiance_rho_dict_helio, file_rho_jd_dict, file_obs_data_dict, file_phys_data_dict, all_names, all_samples, all_weights, rho_corrected, eta_corrected, sigma_corrected, tau_corrected, mm_size_corrected, mass_distr, kinetic_energy_all, energy_per_cs_before_erosion_backup, energy_per_mass_before_erosion_backup, erosion_beg_vel_backup, erosion_beg_mass_backup, erosion_beg_dyn_press_backup, mass_at_erosion_change_backup, dyn_press_at_erosion_change_backup, main_mass_exhaustion_ht_backup, main_bottom_ht_backup, kc_all) = pickle.load(f)
-    print(f"Loaded shower distrb plot data from: {input_dirfile + os.sep + 'shower_distrb_plot_data.pkl'}")
+    print(f"Loaded shower distrb plot data from: {input_dirfile}")
     return (variables, num_meteors, file_radiance_rho_dict, file_radiance_rho_dict_helio, file_rho_jd_dict, file_obs_data_dict, file_phys_data_dict, all_names, all_samples, all_weights, rho_corrected, eta_corrected, sigma_corrected, tau_corrected, mm_size_corrected, mass_distr, kinetic_energy_all, energy_per_cs_before_erosion_backup, energy_per_mass_before_erosion_backup, erosion_beg_vel_backup, erosion_beg_mass_backup, erosion_beg_dyn_press_backup, mass_at_erosion_change_backup, dyn_press_at_erosion_change_backup, main_mass_exhaustion_ht_backup, main_bottom_ht_backup, kc_all) # , erosion_energy_per_unit_cross_section_corrected, erosion_energy_per_unit_mass_corrected, erosion_energy_per_unit_cross_section_end_corrected, erosion_energy_per_unit_mass_end_corrected
 
 
@@ -14519,7 +14896,7 @@ if __name__ == "__main__":
         help="Path to walk and find .pickle files.")
     
     arg_parser.add_argument('--output_dir', metavar='OUTPUT_DIR', type=str,
-        default=r"",
+        default=r"C:\Users\maxiv\Documents\UWO\Papers\3)Sporadics\wakecheck",
         help="Output directory, if not given is the same as input_dir.")
     
     arg_parser.add_argument('--name', metavar='NAME', type=str,
@@ -14531,6 +14908,21 @@ if __name__ == "__main__":
 
     arg_parser.add_argument('--correlation_plot', action='store_true',
         help="Flag to enable correlation plot.")
+
+    arg_parser.add_argument('--wake_filter_csv', metavar='CSV_PATH', type=str,
+        default=r"C:\Users\maxiv\Documents\UWO\Papers\3)Sporadics\wakecheck\selected_wake_fit_meteors.csv",
+        help=("Optional one-column/Event CSV of accepted wake-fit meteor IDs. "
+              "When supplied, only those meteors are used for all downstream "
+              "tables and plots."))
+
+    arg_parser.add_argument('--wake_filter_tolerance', metavar='SECONDS', type=int,
+        default=2,
+        help="Timestamp tolerance in seconds when matching CSV event IDs (default: 2).")
+
+    arg_parser.add_argument('--wake_output_subdir', metavar='SUBDIR', type=str,
+        default="good_wake_only",
+        help=("Subdirectory used for filtered tables/plots so the full-sample "
+              "outputs are not overwritten (default: good_wake_only)."))
 
     # Parse
     cml_args = arg_parser.parse_args()
@@ -14546,6 +14938,13 @@ if __name__ == "__main__":
     if not os.path.exists(cml_args.output_dir):
         os.makedirs(cml_args.output_dir)
 
+    # Keep wake-selected products separate from the complete-sample products.
+    analysis_output_dir = cml_args.output_dir
+    if cml_args.wake_filter_csv:
+        analysis_output_dir = os.path.join(cml_args.output_dir, cml_args.wake_output_subdir)
+        os.makedirs(analysis_output_dir, exist_ok=True)
+        print(f"Good-wake-only outputs will be written to: {analysis_output_dir}")
+
     # if name is empty set it to the input_dir
     if cml_args.name == "":
         # split base on the os.sep() and get the last element
@@ -14556,9 +14955,15 @@ if __name__ == "__main__":
      file_phys_data_dict, all_names, all_samples, all_weights, rho_corrected, eta_corrected, sigma_corrected, tau_corrected, 
      mm_size_corrected, mass_distr, kinetic_energy_all, energy_per_cs_before_erosion_backup, energy_per_mass_before_erosion_backup, 
      erosion_beg_vel_backup, erosion_beg_mass_backup, erosion_beg_dyn_press_backup, mass_at_erosion_change_backup, 
-     dyn_press_at_erosion_change_backup, main_mass_exhaustion_ht_backup, main_bottom_ht_backup, kc_all)=open_all_shower_data(cml_args.input_dir, cml_args.output_dir, cml_args.name)
+     dyn_press_at_erosion_change_backup, main_mass_exhaustion_ht_backup, main_bottom_ht_backup, kc_all)=open_all_shower_data(
+        cml_args.input_dir,
+        analysis_output_dir,
+        cml_args.name,
+        wake_filter_csv=(cml_args.wake_filter_csv or None),
+        wake_filter_tolerance_s=cml_args.wake_filter_tolerance,
+     )
     
-    shower_distrb_plot(cml_args.output_dir, cml_args.name, variables, num_meteors, file_radiance_rho_dict, file_radiance_rho_dict_helio, file_rho_jd_dict, 
+    shower_distrb_plot(analysis_output_dir, cml_args.name, variables, num_meteors, file_radiance_rho_dict, file_radiance_rho_dict_helio, file_rho_jd_dict, 
                        file_obs_data_dict, file_phys_data_dict, all_names, all_samples, all_weights, rho_corrected, eta_corrected, sigma_corrected, 
                        tau_corrected, mm_size_corrected, mass_distr, kinetic_energy_all, energy_per_cs_before_erosion_backup, 
                        energy_per_mass_before_erosion_backup, erosion_beg_vel_backup, erosion_beg_mass_backup, erosion_beg_dyn_press_backup, 

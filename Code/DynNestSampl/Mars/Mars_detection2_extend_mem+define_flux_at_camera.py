@@ -1952,6 +1952,10 @@ def parse_args() -> argparse.Namespace:
     )
 
     # Manual fallback for testing a known m*v^x sensitivity boundary.
+    parser.add_argument(
+        "--allow-below-reference-mass", action="store_true",
+        help="Allow mass edges below the MEM reference mass; the Grün law (as used inside MEM 3) scales the flux downwards.",
+    )
     parser.add_argument("--proxy-exponent-x", type=float, default=None)
     parser.add_argument("--proxy-reference-mass-kg", type=float, default=None)
     parser.add_argument("--proxy-reference-speed-kms", type=float, default=None)
@@ -2099,7 +2103,7 @@ def main() -> None:
         )
 
     mass_edges_g = parse_mass_edges(args.mass_edges_g)
-    if mass_edges_g[0] < float(args.reference_mass_g) - 1.0e-12:
+    if mass_edges_g[0] < float(args.reference_mass_g) - 1.0e-12 and not args.allow_below_reference_mass:
         raise ValueError(
             "The first requested mass edge is below the MEM reference mass. "
             "This tool is intended to extend MEM to larger masses."

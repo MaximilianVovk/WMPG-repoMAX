@@ -69,7 +69,7 @@ import json
 import math
 import pickle
 import re
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -182,6 +182,7 @@ def camera_presets(
     vertical_optical_depth: float,
     minimum_frames_emccd: float,
     minimum_frames_meteorcam: float,
+    emccd_fov_deg: float = 14.7,
 ) -> dict[str, CameraConfig]:
     common = dict(
         pointing_mode=pointing_mode,
@@ -195,8 +196,8 @@ def camera_presets(
             limiting_magnitude=7.0,
             fps=32.0,
             minimum_frames=minimum_frames_emccd,
-            horizontal_fov_deg=9.7,
-            vertical_fov_deg=9.7,
+            horizontal_fov_deg=emccd_fov_deg,
+            vertical_fov_deg=emccd_fov_deg,
             **common,
         ),
         "meteorcam": CameraConfig(
@@ -3064,6 +3065,113 @@ def save_text_summary(path: Path, summary: dict[str, Any]) -> None:
 # CLI and main
 # -----------------------------------------------------------------------------
 
+# -----------------------------------------------------------------------------
+# Sensitivity analysis: trigger mapping, optical depth, bootstrap over meteors
+# -----------------------------------------------------------------------------
+
+def _grid_totals(args, camera, profiles, metrics, mem_speeds, mem_flux, height_edges) -> dict[str, float]:
+    grid = build_height_speed_grid(
+        profiles=profiles,
+        metrics=metrics,
+        mem_speeds_kms=mem_speeds,
+        mem_flux_m2_yr=mem_flux,
+        height_edges_km=height_edges,
+        speed_kernel_sigma_kms=args.speed_kernel_sigma_kms,
+        minimum_kernel_weight=args.minimum_kernel_weight,
+        minimum_effective_meteors=args.minimum_effective_meteors,
+        maximum_nearest_speed_distance_kms=args.maximum_nearest_speed_distance_kms,
+        slow_branch_max_kms=args.slow_branch_max_kms,
+        fast_branch_min_kms=args.fast_branch_min_kms,
+        intermediate_mode=args.intermediate_mode,
+        minimum_detected_frames=camera.minimum_frames,
+        aggregate_frame_filter=args.aggregate_frame_filter,
+        night_fraction=args.night_fraction,
+        clear_fraction=args.clear_fraction,
+        duty_cycle=args.duty_cycle,
+    )
+    return {
+        key: float(np.sum(grid[key]))
+        for key in (
+            "annual_events_full_time_lower",
+            "annual_events_full_time",
+            "annual_events_full_time_upper",
+            "annual_events_observable_lower",
+            "annual_events_observable",
+            "annual_events_observable_upper",
+        )
+    }
+
+
+def run_sensitivity_analysis(
+    args, camera, profiles, metrics, mem_speeds, mem_flux, height_edges, root_output: Path, prefix: str
+) -> dict[str, Any]:
+    """Rates per trigger mapping, per vertical optical depth and a bootstrap over meteors."""
+    out: dict[str, Any] = {}
+    rows: list[dict[str, Any]] = []
+
+    # 1) One trigger mapping at a time (each meteor gets the full weight).
+    scenarios = sorted({p.scenario for p in profiles})
+    if len(scenarios) > 1:
+        for scenario in scenarios:
+            idx = [i for i, p in enumerate(profiles) if p.scenario == scenario]
+            sub_p = [replace(profiles[i], scenario_weight=1.0) for i in idx]
+            sub_m = [replace(metrics[i], scenario_weight=1.0) for i in idx]
+            tot = _grid_totals(args, camera, sub_p, sub_m, mem_speeds, mem_flux, height_edges)
+            rows.append({"analysis": "trigger_mapping", "value": scenario, **tot})
+            print(f"{camera.name}: mapping {scenario}: observable nominal {tot['annual_events_observable']:.1f}/yr")
+
+    # 2) Vertical optical depth sweep (camera metrics recomputed).
+    taus = [float(x) for x in str(args.optical_depth_sweep).split(",") if x.strip()]
+    for tau in taus:
+        cam_tau = replace(camera, vertical_optical_depth=tau)
+        met_tau = [profile_camera_metric(p, cam_tau, args.elevation_subdivisions) for p in profiles]
+        tot = _grid_totals(args, cam_tau, profiles, met_tau, mem_speeds, mem_flux, height_edges)
+        rows.append({"analysis": "optical_depth", "value": tau, **tot})
+        print(f"{camera.name}: tau={tau:.2f}: observable nominal {tot['annual_events_observable']:.1f}/yr")
+
+    # 3) Bootstrap over physical meteors (all mappings of a drawn meteor kept together).
+    n_boot = int(args.bootstrap_samples)
+    if n_boot > 0:
+        rng = np.random.default_rng(int(args.bootstrap_seed))
+        names = sorted({p.meteor_name for p in profiles})
+        by_name: dict[str, list[int]] = {}
+        for i, p in enumerate(profiles):
+            by_name.setdefault(p.meteor_name, []).append(i)
+        boot_vals = []
+        for b in range(n_boot):
+            draw = rng.choice(len(names), size=len(names), replace=True)
+            sub_p, sub_m = [], []
+            for k, j in enumerate(draw):
+                tag = f"{names[j]}#bs{k}"
+                for i in by_name[names[j]]:
+                    sub_p.append(replace(profiles[i], meteor_name=tag))
+                    sub_m.append(replace(metrics[i], meteor_name=tag))
+            tot = _grid_totals(args, camera, sub_p, sub_m, mem_speeds, mem_flux, height_edges)
+            boot_vals.append(tot["annual_events_observable"])
+            rows.append({"analysis": "bootstrap", "value": b, **tot})
+        boot_vals = np.asarray(boot_vals)
+        out["bootstrap_observable_percentiles_2p5_16_50_84_97p5"] = [
+            float(x) for x in np.percentile(boot_vals, [2.5, 16, 50, 84, 97.5])
+        ]
+        out["bootstrap_samples"] = n_boot
+        print(
+            f"{camera.name}: bootstrap observable 16/50/84% = "
+            + " / ".join(f"{x:.1f}" for x in np.percentile(boot_vals, [16, 50, 84]))
+        )
+
+    # Effective number of meteors carrying the rate (Kish) from the per-meteor weights.
+    csv_path = root_output/f"{prefix}_sensitivity.csv"
+    if rows:
+        keys = list(rows[0].keys())
+        with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=keys)
+            writer.writeheader()
+            writer.writerows(rows)
+        out["sensitivity_csv"] = str(csv_path)
+    out["rows"] = [r for r in rows if r["analysis"] != "bootstrap"]
+    return out
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Estimate ground-based Martian meteor-camera yield from Mars light curves and MEM flux."
@@ -3142,7 +3250,11 @@ def parse_args() -> argparse.Namespace:
         help="Comma-separated Mars profiles: rho,dyn_pressure,energy,single_body.",
     )
 
-    parser.add_argument("--cameras", default="emccd,meteorcam")
+    parser.add_argument("--cameras", default="emccd")
+    parser.add_argument(
+        "--emccd-fov-deg", type=float, default=14.7,
+        help="Square field of view of the EMCCD preset (deg). The Mars EMCCD is 14.7 x 14.7 deg.",
+    )
     parser.add_argument("--camera-config-json", default=None)
     parser.add_argument("--meteorcam-fov-deg", type=float, default=46.0)
     parser.add_argument("--minimum-frames-emccd", type=float, default=4.0)
@@ -3220,6 +3332,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--clear-fraction", type=float, default=0.5)
     parser.add_argument("--duty-cycle", type=float, default=1.0)
     parser.add_argument("--vertical-optical-depth", type=float, default=0.3)
+    parser.add_argument(
+        "--optical-depth-sweep", default="",
+        help="Comma-separated vertical optical depths for a sensitivity sweep, e.g. 0.3,0.6,1.0.",
+    )
+    parser.add_argument(
+        "--bootstrap-samples", type=int, default=0,
+        help="Number of bootstrap resamplings of the physical meteors (0 = off).",
+    )
+    parser.add_argument("--bootstrap-seed", type=int, default=12345)
+    parser.add_argument(
+        "--sensitivity", action="store_true",
+        help="Also report the rate per trigger mapping, the optical-depth sweep and the bootstrap.",
+    )
 
     return parser.parse_args()
 
@@ -3273,6 +3398,7 @@ def main() -> None:
             vertical_optical_depth=args.vertical_optical_depth,
             minimum_frames_emccd=args.minimum_frames_emccd,
             minimum_frames_meteorcam=args.minimum_frames_meteorcam,
+            emccd_fov_deg=args.emccd_fov_deg,
         )
         requested = [item.strip().lower() for item in args.cameras.split(",") if item.strip()]
         missing = [item for item in requested if item not in presets]
@@ -3468,6 +3594,11 @@ def main() -> None:
                 "All generated camera plots place peak luminous height on the vertical axis.",
             ],
         }
+        if args.sensitivity:
+            camera_summary["sensitivity"] = run_sensitivity_analysis(
+                args, camera, profiles, metrics, mem_speeds, mem_flux,
+                height_edges, root_output, prefix,
+            )
         summary_json.write_text(
             json.dumps(_safe_json(camera_summary), indent=2), encoding="utf-8"
         )

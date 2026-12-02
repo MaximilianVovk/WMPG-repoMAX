@@ -727,6 +727,17 @@ def _compact_lightcurve_overlay_data(sim_result: SimulationResults, max_points: 
     }
 
 
+# Set by --paper-figures: no titles, larger fonts, vector PDF next to each PNG.
+PAPER_STYLE = False
+
+
+def _paper_savefig(fig_or_plt, path, **kw):
+    fig_or_plt.savefig(path, **kw)
+    if PAPER_STYLE:
+        kw.pop("dpi", None)
+        fig_or_plt.savefig(os.path.splitext(str(path))[0] + ".pdf", **kw)
+
+
 def plot_lightcurve_earth_vs_mars_dyn_pressure(
     obs_data: Any,
     best_guess_obj_plot: SimulationResults,
@@ -764,7 +775,7 @@ def plot_lightcurve_earth_vs_mars_dyn_pressure(
             obs_data.height_lum[mask] / 1000,
             "x--",
             color=station_colors[station],
-            label=station,
+            label=(f"Observed, station {station}" if PAPER_STYLE else station),
         )
 
     y_min = ax.get_ylim()[0]
@@ -878,11 +889,21 @@ def plot_lightcurve_earth_vs_mars_dyn_pressure(
     #     linestyle="--",
     # )
 
+    mars_mag = np.asarray(best_guess_obj_plot_mars_dyn_press.abs_magnitude, dtype=float)
+    mars_ht = np.asarray(best_guess_obj_plot_mars_dyn_press.leading_frag_height_arr, dtype=float) / 1000
+    if PAPER_STYLE and mars_mag.size:
+        # Drop the faint tail after the peak (fainter than +2 mag, far below the
+        # -5 mag needed by METEORCAM from orbit).
+        peak = int(np.nanargmin(mars_mag))
+        after = np.where(mars_mag[peak:] > 2.0)[0]
+        if after.size:
+            mars_mag = mars_mag[:peak + after[0]]
+            mars_ht = mars_ht[:peak + after[0]]
     ax.plot(
-        best_guess_obj_plot_mars_dyn_press.abs_magnitude,
-        best_guess_obj_plot_mars_dyn_press.leading_frag_height_arr / 1000,
+        mars_mag,
+        mars_ht,
         color="red",
-        label="Mars Meteor",
+        label=("Simulated at Mars" if PAPER_STYLE else "Mars Meteor"),
     )
 
     # ax.plot(
@@ -902,7 +923,9 @@ def plot_lightcurve_earth_vs_mars_dyn_pressure(
     #     if heightsame_dynpress_change_mars is not None:
     #         ax.axhline(y=heightsame_dynpress_change_mars / 1000, color="tab:brown", linestyle="-.")
 
-    ax.set_xlabel("Abs.Mag [-]", fontsize=15)
+    ax.set_xlabel("Absolute magnitude" if PAPER_STYLE else "Abs.Mag [-]", fontsize=15)
+    if PAPER_STYLE:
+        ax.tick_params(labelsize=13)
     ax.grid()
 
     x_min = ax.get_xlim()[0]
@@ -920,11 +943,16 @@ def plot_lightcurve_earth_vs_mars_dyn_pressure(
         cbar = plt.colorbar(sm, ax=ax, fraction=0.046, pad=0.02)
         cbar.set_label("Synthetic Mars speed [km/s]")
 
-    ax.legend(fontsize=12, loc="upper right")
+    if PAPER_STYLE:
+        if mars_ht.size:
+            ax.set_ylim(max(new_ax_min, float(np.nanmin(mars_ht)) - 3.0), new_ax_max)
+        ax.legend(fontsize=10, loc="upper left", framealpha=0.9)
+    else:
+        ax.legend(fontsize=12, loc="upper right")
     plt.tight_layout()
 
     output_path = os.path.join(output_dir, base_name + "_Lightcurve_Earth_vs_Mars.png")
-    plt.savefig(output_path, dpi=300)
+    _paper_savefig(plt, output_path, dpi=300)
     plt.close()
     return output_path
 
@@ -1904,7 +1932,8 @@ def plot_mars_detected_3d_view(
 
     if title is None:
         title = "Mars meteor camera sampling"
-    ax.set_title(title)
+    if not PAPER_STYLE:
+        ax.set_title(title)
     ax.view_init(elev=18, azim=-58)
 
     ax.legend(loc="upper right", fontsize=9)
@@ -1938,7 +1967,7 @@ def plot_mars_detected_3d_view(
     )
 
     plt.tight_layout()
-    plt.savefig(out_path, dpi=300)
+    _paper_savefig(plt, out_path, dpi=300)
     plt.close(fig)
     return out_path
 
@@ -2229,7 +2258,8 @@ def plot_camera_fov_mars(
     ax.grid(alpha=0.20)
     ax.set_xlabel("Horizontal angle from Mars center [deg]")
     ax.set_ylabel("Vertical angle from Mars center [deg]")
-    ax.set_title(title or "Mars-centered camera FoV")
+    if not PAPER_STYLE:
+        ax.set_title(title or "Mars-centered camera FoV")
 
     sampled_time = np.asarray(dots["time_s"], dtype=float)
     sampled_app_mag = np.asarray(dots["app_mag"], dtype=float)
@@ -2293,8 +2323,9 @@ def plot_camera_fov_mars(
     ax_mag.set_xlabel(time_label)
     # ax_mag.set_ylabel("Apparent magnitude")
     # make te ticks smaller
-    ax_mag.tick_params(axis="both", which="major", labelsize=6)
-    ax_mag.set_title("Sampled apparent-magnitude light curve")
+    ax_mag.tick_params(axis="both", which="major", labelsize=9 if PAPER_STYLE else 6)
+    if not PAPER_STYLE:
+        ax_mag.set_title("Sampled apparent-magnitude light curve")
     ax_mag.grid(alpha=0.3)
     ax_mag.legend(fontsize=8)
 
@@ -2345,7 +2376,7 @@ def plot_camera_fov_mars(
         ax.legend(loc="upper right", fontsize=9)
 
     print(f"Saving FoV plot to: {out_path}")
-    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    _paper_savefig(fig, out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
     if not os.path.exists(out_path):
@@ -3139,8 +3170,17 @@ def plot_detection_likelihood_surface(
     limiting_apparent_magnitude: float | None = None,
     grid_size: int = 240,
     annotate_frame_counts: bool = False,
+    paper_style: bool = False,
 ) -> str:
-    """Plot detection probability over the Mars velocity-initial mass plane."""
+    """Plot detection probability over the Mars velocity-initial mass plane.
+
+    With ``paper_style=True`` the title and footer are omitted, axis labels,
+    ticks and legend are enlarged, and a vector PDF is written next to the PNG.
+    """
+    label_fs = 18 if paper_style else None
+    tick_fs = 15 if paper_style else None
+    legend_fs = 14 if paper_style else 9
+    clabel_fs = 14 if paper_style else 9
     arrays = _detection_likelihood_arrays(event_records)
     valid = arrays["valid"]
     if not np.any(valid):
@@ -3198,7 +3238,7 @@ def plot_detection_likelihood_surface(
     ax.clabel(
         contours,
         fmt={0.1: "10%", 0.5: "50%", 0.9: "90%"},
-        fontsize=9,
+        fontsize=clabel_fs,
     )
 
     ax.scatter(
@@ -3232,7 +3272,11 @@ def plot_detection_likelihood_surface(
     colorbar = fig.colorbar(filled, ax=ax, pad=0.02)
     colorbar.set_label(
         f"Estimated probability of camera detection (>= {minimum_frames} frames)"
+        if not paper_style else f"Detection probability (\u2265{minimum_frames} frames)",
+        fontsize=label_fs,
     )
+    if paper_style:
+        colorbar.ax.tick_params(labelsize=tick_fs)
     probability_ticks = np.linspace(0.0, 1.0, 6)
     colorbar.set_ticks(probability_ticks)
     colorbar.set_ticklabels([
@@ -3241,17 +3285,21 @@ def plot_detection_likelihood_surface(
 
     gamma = _finite_float(model.get("equivalent_speed_exponent_gamma"))
     ax.set_yscale("log")
-    ax.set_xlabel("Initial velocity at Mars [km/s]")
-    ax.set_ylabel("Initial meteoroid mass [kg]")
-    ax.set_title(
-        "Empirical METEORCAM camera-detection likelihood\n"
-        f"LM = {limiting_apparent_magnitude:.1f}; minimum = "
-        f"{minimum_frames} frames; luminous proxy approximately m v^{gamma:.2f}"
-    )
+    ax.set_xlabel("Initial velocity at Mars [km/s]", fontsize=label_fs)
+    ax.set_ylabel("Initial meteoroid mass [kg]", fontsize=label_fs)
+    if paper_style:
+        ax.tick_params(axis="both", which="major", labelsize=tick_fs)
+    else:
+        ax.set_title(
+            "Empirical METEORCAM camera-detection likelihood\n"
+            f"LM = {limiting_apparent_magnitude:.1f}; minimum = "
+            f"{minimum_frames} frames; luminous proxy approximately m v^{gamma:.2f}"
+        )
     ax.grid(True, which="both", alpha=0.18)
-    ax.legend(loc="lower right", fontsize=9, framealpha=0.92)
+    ax.legend(loc="lower right", fontsize=legend_fs, framealpha=0.92)
 
-    fig.text(
+    if not paper_style:
+      fig.text(
         0.02, 0.015,
         (
             f"Robust peak-magnitude fit: sigma="
@@ -3267,8 +3315,10 @@ def plot_detection_likelihood_surface(
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.tight_layout(rect=(0.0, 0.04, 1.0, 1.0))
+    fig.tight_layout(rect=(0.0, 0.0 if paper_style else 0.04, 1.0, 1.0))
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    if paper_style:
+        fig.savefig(out_path.with_suffix(".pdf"), bbox_inches="tight")
     plt.close(fig)
     return str(out_path)
 
@@ -3793,6 +3843,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--focal-length-mm", type=float, default=None, help="Camera focal length in mm. Used with sensor size to compute FoV.")
     parser.add_argument("--aperture-mm", type=float, default=None, help="Optional aperture diameter in mm, used for annotation.")
 
+    parser.add_argument(
+        "--paper-figures", action="store_true",
+        help="Publication style: no plot titles, larger fonts, cleaned light-curve legend, PDF copies.",
+    )
     return parser.parse_args()
 
 
@@ -5242,6 +5296,8 @@ def run_batch_folder(args: argparse.Namespace, input_folder: str | Path) -> dict
 
 def main() -> None:
     args = parse_args()
+    global PAPER_STYLE
+    PAPER_STYLE = bool(getattr(args, "paper_figures", False))
 
     if args.input is not None:
         input_path = Path(args.input).expanduser()

@@ -21,5 +21,5 @@ m_init, 10**(np.floor(np.log10(m_0)-1)), 2*10**(np.floor(np.log10(m_0)+2)),log		
 rho,300,3500                     													# rho [kg/m^3]
 sigma,0.005/1e6,fix			          												# sigma [kg/J]
 erosion_bins_per_10mass,2,fix														# 
-noise_lag,1,1000          												            # noise_lag [m] (inverse gamma distribution)
-noise_lum,1,1000                     												# noise_lum [J/s] (inverse gamma distribution)
+noise_lag,1,1000,log          												        # noise_lag [m] (inverse gamma distribution)
+noise_lum,low_lum/100,low_lum*100,log    

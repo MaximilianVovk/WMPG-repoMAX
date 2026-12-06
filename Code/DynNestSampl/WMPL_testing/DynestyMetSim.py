@@ -861,7 +861,7 @@ def _writeBestFitWakeRMSD(stream, result):
 
 
 def _writeBestFitWakeScores(stream, score, n_lum, n_lag,
-                            normalization_method, align_method):
+                            normalization_method, align_method, normalize_logl=False):
     """Write best-fit wake-only scores; no rows for absent wake data."""
     if score is None:
         return
@@ -870,7 +870,12 @@ def _writeBestFitWakeScores(stream, score, n_lum, n_lag,
     if n <= 0 or not np.isfinite(raw):
         stream.write("Best fit wake logL: unavailable (no valid wake likelihood)\n")
         return
-    alpha = (n_lum + n_lag) / n
+    if normalize_logl:
+        # same weights as logLikelihoodDynesty with -normLogL
+        alpha = logLNormalizedWeights([n_lum, n_lag, n])[-1]
+        stream.write("Log-likelihood normalized by the number of points of lum, lag and wake (-normLogL)\n")
+    else:
+        alpha = (n_lum + n_lag) / n
     stream.write(f"Best fit wake logL (unweighted): {raw:.12g}\n")
     stream.write(f"Best fit wake logL (weighted contribution): {alpha * raw:.12g}\n")
     stream.write(f"Best fit wake alpha: {alpha:.12g}; N_wake: {n}; "
@@ -4101,9 +4106,17 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         except:
             pass
         f.write('\nBest fit logL: '+str(best_guess_logL)+'\n') # dynesty_run_results.logl[sim_num])+'\n')
+        normalize_logl = getattr(obs_data_logL, "normalize_logl", False)
+        report_fit_data = getattr(obs_data_logL, "fit_data", ("lum", "lag", "wake"))
+        if normalize_logl:
+            # only the terms used in the log-likelihood count for the normalized weights
+            n_lum_report = len(obs_data_logL.luminosity) if "lum" in report_fit_data else 0
+            n_lag_report = len(obs_data_logL.lag) if "lag" in report_fit_data else 0
+        else:
+            n_lum_report, n_lag_report = len(obs_data_logL.luminosity), len(obs_data_logL.lag)
         _writeBestFitWakeScores(
-            f, best_wake_score, len(obs_data_logL.luminosity), len(obs_data_logL.lag),
-            normalization_method, align_method,
+            f, best_wake_score, n_lum_report, n_lag_report,
+            normalization_method, align_method, normalize_logl=normalize_logl,
         )
         _writeBestFitWakeRMSD(f, best_wake_rmsd)
         if diff_logL is not None:
@@ -5273,7 +5286,8 @@ def integrateLuminosity(all_simulated_time, time_fps, luminosity_arr, dt, fps, P
         time_fps: [ndarray] Array of time steps corresponding to the frames (observed time).
         luminosity_arr: [ndarray] Array of simulated luminosity values corresponding to `all_simulated_time`.
         dt: [float] Simulation time step (not actively used in simple mean calculation but kept for signature).
-        fps: [float] Frames per second, defining the integration window (1/fps).
+        fps: [float or ndarray] Frames per second, defining the integration window (1/fps). An array gives the
+            fps of each `time_fps` point (cameras with different fps).
         P_0m: [float] Power of a zero-magnitude meteor (approx 840 W).
 
     Return:
@@ -5285,10 +5299,12 @@ def integrateLuminosity(all_simulated_time, time_fps, luminosity_arr, dt, fps, P
     # make a copy of the luminosity_arr to make the new_luminosity_arr
     new_luminosity_arr = np.full(len(time_fps), np.nan)
     new_abs_magnitude = np.full(len(time_fps), np.nan)
+    per_point_fps = np.ndim(fps) > 0
     # new_luminosity_arr = self.luminosity_arr
     for i in range(len(time_fps)):
+        fps_i = fps[i] if per_point_fps else fps
         # pick all the self.time_arr between time_sampled_lum[i]-1/fps and time_sampled_lum[i] in self.time_arr
-        mask = (all_simulated_time > time_fps[i]-1/fps) & (all_simulated_time <= time_fps[i])
+        mask = (all_simulated_time > time_fps[i]-1/fps_i) & (all_simulated_time <= time_fps[i])
         # sum them together and divide by 1/self.fps_lum
         # new_luminosity_arr[i] = (np.sum(luminosity_arr[mask])*dt)/abs(np.max(all_simulated_time[mask])-np.min(all_simulated_time[mask])) # 1/self.fps_lum
         # simply take the mean of the luminosity_arr[mask] and assign it to new_luminosity_arr[i]
@@ -5389,6 +5405,93 @@ def prepareSimulationPhotometry(sim_data, obs_data, integrate_to_camera=True):
     return luminosity, magnitude, P_0m
 
 
+def findCameraFile(camera_path="", folder=""):
+    """ Return the .camera file to use: camera_path if it is a file, the first .camera file in camera_path if
+    it is a folder, otherwise the first .camera file in folder (the observation folder). "" if none found. """
+    for path in (camera_path, folder):
+        if not path:
+            continue
+        if os.path.isfile(path):
+            return path
+        if os.path.isdir(path):
+            camera_files = sorted(f for f in os.listdir(path) if f.endswith(".camera"))
+            if camera_files:
+                return os.path.join(path, camera_files[0])
+        if path == camera_path:
+            raise FileNotFoundError(f"Camera file/folder {camera_path} not found or without .camera files")
+    return ""
+
+
+def readCameraFile(file_path):
+    """ Read a .camera file, blocks of 'key = value' lines separated by an empty line, e.g.:
+
+        ID = 1G,2G,1F,2F    # stations that share these settings (matched exactly, or as part of the station name)
+        P_0m = 935          # power of a zero magnitude meteor [W] (optional, default as without the .camera file)
+        fps = 32            # frames per second (optional, default from the median time between the frames)
+        data = lum          # lum, lag, lum,lag or none (data used for the luminosity and/or the lag)
+
+    Stations of the trajectory not in the .camera file are not used.
+
+    Return:
+        entries: [list] One dict per block with 'ids' (list), 'P_0m' and 'fps' (float, nan if not given) and 'data' (set).
+    """
+    entries = []
+    current = {}
+
+    def closeBlock():
+        if not current:
+            return
+        if 'id' not in current:
+            raise ValueError(f"{file_path}: camera block without ID: {current}")
+        data = {d for d in re.split(r"[\s,;]+", current.get('data', 'lum,lag').lower()) if d}
+        if 'both' in data or 'all' in data:
+            data = {'lum', 'lag'}
+        unknown = data - {'lum', 'lag', 'none'}
+        if unknown:
+            raise ValueError(f"{file_path}: unknown data {unknown} for {current['id']}, use lum, lag, lum,lag or none")
+        entries.append({
+            'ids': [s.strip() for s in current['id'].split(',') if s.strip()],
+            'P_0m': float(current['p_0m']) if current.get('p_0m', 'nan').lower() not in ('', 'nan') else np.nan,
+            'fps': float(current['fps']) if current.get('fps', 'nan').lower() not in ('', 'nan') else np.nan,
+            'data': data - {'none'},
+        })
+        current.clear()
+
+    with open(file_path, 'r') as f:
+        for line in f:
+            line = line.split('#', 1)[0].strip()
+            if not line:
+                closeBlock()
+                continue
+            if '=' not in line:
+                continue
+            key, value = [s.strip() for s in line.split('=', 1)]
+            key = key.lower()
+            # a new ID starts a new block also without an empty line in between
+            if key == 'id' and 'id' in current:
+                closeBlock()
+            current[key] = value
+    closeBlock()
+
+    print(f"Camera file {file_path}:")
+    for entry in entries:
+        print(f"  {','.join(entry['ids'])}: P_0m={entry['P_0m']} W, fps={entry['fps']}, data={sorted(entry['data']) or 'none'}")
+    return entries
+
+
+def matchCameraEntry(station_id, camera_entries):
+    """ Return the .camera entry of a station: exact match first (case insensitive), then an ID contained in the
+    station name (e.g. 1T in 01T or 01T'-Mirfit). None if the station is not in the .camera file. """
+    station = str(station_id).upper()
+    for entry in camera_entries:
+        if any(station == cam_id.upper() for cam_id in entry['ids']):
+            return entry
+    for entry in camera_entries:
+        if any(cam_id.upper() in station for cam_id in entry['ids']):
+            return entry
+    return None
+
+
 class ObservationData:
     """ Class to load the observation data and create an object.
 
@@ -5406,16 +5509,23 @@ class ObservationData:
         lum_noise_method: [str] How to estimate noise_lum when not given in the prior file: 'snr' (SNR based,
             invgamma prior), 'scatter' (flat prior between the scatter at the start and end of the light curve)
             or 'auto' (snr for .pickle, scatter for USG .txt). 'auto' by default.
+        camera_file: [str] Path to a .camera file (see readCameraFile) giving for each station P_0m, fps and if
+            it is used for the luminosity and/or the lag (.pickle only). It has priority over use_all_cameras and
+            the P_0m/fps of the prior file. Empty string (default) to pick the cameras as before.
 
     """
     def __init__(self, obs_file_path, use_all_cameras=False, lag_noise_prior=40, lum_noise_prior=2.5, noise_wake_prior=100,
-                 fps_prior=np.nan, P_0m_prior=np.nan, pick_position=0, prior_file_path="", lum_noise_method="auto"):
+                 fps_prior=np.nan, P_0m_prior=np.nan, pick_position=0, prior_file_path="", lum_noise_method="auto",
+                 camera_file=""):
         self.noise_lag = lag_noise_prior
         self.noise_lum = lum_noise_prior
         self.noise_wake = noise_wake_prior
         self.file_name = obs_file_path
         self.is_usg = False
         self.has_lag = True
+        # per luminosity point fps, only set with a .camera file (cameras with different fps), None otherwise
+        self.fps_lum_arr = None
+        self.camera_file = camera_file
 
         # check obs_file_path is a list if so take the first element
         if isinstance(obs_file_path, list):
@@ -5424,7 +5534,7 @@ class ObservationData:
         # check if the file is a json file
         if obs_file_path.endswith('.pickle'):
             self.lum_noise_method = "snr" if lum_noise_method == "auto" else lum_noise_method
-            self.loadPickleData(use_all_cameras,pick_position,prior_file_path, fps_prior, P_0m_prior)
+            self.loadPickleData(use_all_cameras,pick_position,prior_file_path, fps_prior, P_0m_prior, camera_file)
         elif obs_file_path.endswith('.json'):
             self.lum_noise_method = lum_noise_method
             self.loadJSONData(use_all_cameras)
@@ -5456,7 +5566,7 @@ class ObservationData:
         print(f"Saved object state to {filepath}")
 
     def loadPickleData(self, use_all_cameras=False, pick_position=0, prior_file_path="", fps_prior=np.nan,
-                       P_0m_prior=np.nan):
+                       P_0m_prior=np.nan, camera_file=""):
         """ Load the pickle file(s) and create a dictionary keyed by each file name.
 
         Each file's data (e.g., list of station IDs, dens_co, zenith_angle, etc.) goes into a sub-dict.
@@ -5467,10 +5577,19 @@ class ObservationData:
             prior_file_path: [str] Path to a prior file. Empty string by default.
             fps_prior: [float] Prior override for FPS. np.nan by default.
             P_0m_prior: [float] Prior override for P_0m (power of zero magnitude, in Watts). np.nan by default.
+            camera_file: [str] Path to a .camera file with P_0m, fps and data (lum/lag) of each station. If given
+                it decides which stations are used for luminosity and lag. Empty string by default.
 
         """
 
         print('Loading pickle file(s):', self.file_name)
+
+        camera_entries = readCameraFile(camera_file) if camera_file else None
+        if camera_entries is not None:
+            if use_all_cameras:
+                print("NOTE: .camera file given, -all/--all_cameras is ignored")
+            if not np.isnan(P_0m_prior) or not np.isnan(fps_prior):
+                print("NOTE: .camera file given, P_0m/fps of the prior file are ignored for the observations")
 
         # Top-level dictionary.
         combined_obs_dict = {}
@@ -5530,6 +5649,15 @@ class ObservationData:
                 #     print(obs.station_id,'Station uknown\nMake sure the station is either EMCCD or CAMO (i.e. contains in the name 1T, 2T, 1K, 2K, 1G, 2G, 1F, 2F)')
                 #     continue
 
+                # the .camera file has priority on the P_0m of the station
+                camera_fps = np.nan
+                if camera_entries is not None:
+                    camera_entry = matchCameraEntry(obs.station_id, camera_entries)
+                    if camera_entry is not None:
+                        camera_fps = camera_entry['fps']
+                        if not np.isnan(camera_entry['P_0m']):
+                            P_0m = camera_entry['P_0m']
+
                 # check if obs.absolute_magnitudes is a 'NoneType' object
                 if obs.absolute_magnitudes is None:
                     # create an array with the same length as obs.model_ht and fill it with 15
@@ -5561,6 +5689,9 @@ class ObservationData:
                     'height_lag': np.array(obs.model_ht), # m
                     'apparent_magnitudes': apparent_magnitudes_test#np.array(meteorAbsMagnitudeToApparent(np.array(obs.absolute_magnitudes), np.array(obs.meas_range))) # model_range
                     }
+                if camera_entries is not None:
+                    obs_data_camera['fps'] = np.full(len(obs.model_ht), camera_fps, dtype=float)
+                    obs_data_camera['P_0m'] = np.full(len(obs.model_ht), P_0m, dtype=float)
                 obs_data_camera['velocities'][0] = obs.v_init
                 obs_data_dict.append(obs_data_camera)
             
@@ -5583,8 +5714,8 @@ class ObservationData:
         unique_stations = np.unique(combined_obs_dict['flag_station'])
         print('Unique stations:', unique_stations)
 
-        # check if 1T 2T 1G 2G 1F 2F 1K 2K are present in unique_stations
-        if not any(("1T" in station) or 
+        # check if 1T 2T 1G 2G 1F 2F 1K 2K are present in unique_stations (not needed with a .camera file)
+        if camera_entries is None and not any(("1T" in station) or
                 ("2T" in station) or 
                 ("1G" in station) or 
                 ("2G" in station) or 
@@ -5596,8 +5727,11 @@ class ObservationData:
             print('Not EMCCD nor CAMO station found! Use all cameras since it is not known which one is best for luminosity or lag')
             use_all_cameras = True
 
+        if camera_entries is not None:
+            lum_data, lag_data, lum_files, lag_files = self.selectCamerasFromFile(combined_obs_dict, unique_stations, camera_entries)
+
         # check if among the unique_stations there is one of the following 01T or 02T
-        if use_all_cameras==False:
+        elif use_all_cameras==False:
 
             # check if among unique_stations there is one of the following 01G or 02G or 01F or 02F
             if any(("1G" in station) or ("2G" in station) or ("1F" in station) or ("2F" in station) for station in unique_stations):
@@ -5750,6 +5884,8 @@ class ObservationData:
         self.time_lum = lum_data['time']
         self.stations_lum = lum_data['flag_station']
         self.apparent_magnitudes = lum_data['apparent_magnitudes']
+        if camera_entries is not None:
+            self.fps_lum_arr = np.asarray(lum_data['fps'], dtype=float)
 
         # adjusy the pick position to the leading edge of the luminosity if already leading edge useless
         unique_stations = np.unique(self.stations_lum)
@@ -5865,6 +6001,68 @@ class ObservationData:
         #     json_file_path = json_file_path.replace('.pickle', '.json')
         # self.saveToJSON(json_file_path)
 
+    def selectCamerasFromFile(self, combined_obs_dict, unique_stations, camera_entries):
+        """ Pick the luminosity and lag stations, P_0m and fps from the .camera file entries.
+
+        Stations not in the .camera file are not used. A station without fps in the .camera file gets the fps
+        from the median time between its frames. Without lag stations the lag of the luminosity stations is
+        kept as placeholder and not fitted (has_lag = False).
+
+        Return:
+            lum_data, lag_data, lum_files, lag_files
+        """
+        lum_cams, lag_cams = [], []
+        for station in unique_stations:
+            entry = matchCameraEntry(station, camera_entries)
+            if entry is None:
+                print(f"Station {station} not in the .camera file: not used")
+                continue
+            if not entry['data']:
+                print(f"Station {station}: data = none in the .camera file, not used")
+            if 'lum' in entry['data']:
+                lum_cams.append(station)
+            if 'lag' in entry['data']:
+                lag_cams.append(station)
+        print("Stations used for luminosity:", lum_cams)
+        print("Stations used for lag:", lag_cams)
+
+        if not lum_cams:
+            raise ValueError(f"No station with data = lum in the .camera file among the stations {list(unique_stations)}")
+
+        # fps not in the .camera file: median time between the frames of the station (robust to missing frames)
+        for station in sorted(set(lum_cams + lag_cams)):
+            st_mask = combined_obs_dict['flag_station'] == station
+            if np.all(np.isnan(combined_obs_dict['fps'][st_mask])):
+                time_diffs = np.diff(np.sort(combined_obs_dict['time'][st_mask]))
+                time_diffs = time_diffs[time_diffs > 0]
+                if len(time_diffs) == 0:
+                    raise ValueError(f"Cannot compute the fps of station {station}, give it in the .camera file")
+                combined_obs_dict['fps'][st_mask] = np.round(1/np.median(time_diffs))
+                print(f"Station {station}: fps not in the .camera file, computed from the frame time: {combined_obs_dict['fps'][st_mask][0]}")
+
+        def mostPoints(cams):
+            # station with the most points, its P_0m/fps are the scalar ones of the event
+            return max(cams, key=lambda st: np.sum(combined_obs_dict['flag_station'] == st))
+
+        lum_data, lum_files = self.extractLumData(combined_obs_dict, lum_cams)
+        main_lum = combined_obs_dict['flag_station'] == mostPoints(lum_cams)
+        self.P_0m = float(combined_obs_dict['P_0m'][main_lum][0])
+        self.fps_lum = float(combined_obs_dict['fps'][main_lum][0])
+        if len(np.unique(lum_data['P_0m'])) > 1 or len(np.unique(lum_data['fps'])) > 1:
+            print(f"NOTE: luminosity stations with different P_0m {np.unique(lum_data['P_0m'])} W / fps {np.unique(lum_data['fps'])}: "
+                  f"each station is converted and integrated with its own, P_0m={self.P_0m} W of {mostPoints(lum_cams)} is used for the magnitudes")
+
+        if lag_cams:
+            lag_data, lag_files = self.extractLagData(combined_obs_dict, lag_cams)
+            self.fps_lag = float(combined_obs_dict['fps'][combined_obs_dict['flag_station'] == mostPoints(lag_cams)][0])
+        else:
+            print("WARNING: no station with data = lag in the .camera file, the lag is not fitted")
+            lag_data, lag_files = self.extractLagData(combined_obs_dict, lum_cams)
+            self.fps_lag = self.fps_lum
+            self.has_lag = False
+
+        return lum_data, lag_data, lum_files, lag_files
+
     def extractLagData(self, combined_obs_dict, camera_name_lag):
         """ Extract lag data from the combined observation dictionary. """
 
@@ -5922,6 +6120,10 @@ class ObservationData:
                 'flag_station': combined_obs_dict['flag_station'][combined_obs_dict['flag_station'] == camera],
                 'apparent_magnitudes': combined_obs_dict['apparent_magnitudes'][combined_obs_dict['flag_station'] == camera]
             }
+            # per point fps and P_0m of the camera (only with a .camera file)
+            for key in ('fps', 'P_0m'):
+                if key in combined_obs_dict:
+                    lum_data[key] = combined_obs_dict[key][combined_obs_dict['flag_station'] == camera]
             # Extract heights
             heights = lum_data['height']
             # Compute differences between consecutive heights
@@ -6882,7 +7084,8 @@ def resolveFitData(fit_data, obs_data, wake_data=None, use_wake_data=True):
 def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_all_cameras=True,
     only_plot=True, cores=None, pool_MPI=None, pick_position=0, extraprior_file='', save_backup=True,
     use_wake_data=True, noise_wake_limit=-100, region_method="threshold", priorFile_to_update_with_posteriors="",
-    print_progress=True, sampler=None, n_live=None, fit_data="auto", lum_noise_method="auto", force_wake=False):
+    print_progress=True, sampler=None, n_live=None, fit_data="auto", lum_noise_method="auto", force_wake=False,
+    normalize_logl=False, camera_file="", metsim_json=""):
     """ Create the output folder if it doesn't exist and run the Dynesty simulation.
 
     Arguments:
@@ -6907,11 +7110,25 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
         lum_noise_method: [str] 'auto', 'snr' or 'scatter', how to estimate noise_lum (see ObservationData).
         force_wake: [bool] Compute the wake heights from the main trajectory pickle, mapping the wid site IDs
             (e.g. 1) to the stations at the same site (e.g. 01T), so no extra pickle with the wid site IDs is needed. False by default.
+        normalize_logl: [bool] Weight the lum, lag and wake log-likelihood terms by their number of points so
+            each data type has the same weight (see logLNormalizedWeights). False by default.
+        camera_file: [str] Path to a .camera file or a folder with one (see readCameraFile). Empty (default)
+            uses the first .camera file in the observation folder if present, otherwise picks the cameras as before.
+        metsim_json: [str] Path to a MetSim fit .json. If given a .prior (and .extraprior) centered on its values
+            is generated next to it (see generatePriorsFromMetSimJSON), using prior and extraprior_file as
+            templates, and used for the run. Empty string by default.
 
     Return:
         None
 
     """
+
+    if metsim_json:
+        prior, extraprior_file = generatePriorsFromMetSimJSON(metsim_json, template_prior=prior,
+                                                              template_extraprior=extraprior_file)
+        if not input_dir:
+            print("No input data given, only generated the prior files from the MetSim json.")
+            return
 
     if sampler is not None and sampler not in SAMPLER_FILE_EXT:
         raise ValueError(f"Unknown sampler '{sampler}', choose one of {list(SAMPLER_FILE_EXT)}.")
@@ -6991,7 +7208,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             region_method=region_method,   # ADDED
             force_wake=force_wake,
             sampler=sampler,
-            lum_noise_method=lum_noise_method
+            lum_noise_method=lum_noise_method,
+            camera_file=camera_file
         )
 
         # check if finder is empty
@@ -7028,6 +7246,14 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                     flags_dict.pop(noise_name)
             if "wake" not in obs_data.fit_data:
                 wake_data = None
+            # log-likelihood terms normalized by their number of points (carried by obs_data to the workers)
+            obs_data.normalize_logl = bool(normalize_logl)
+            if obs_data.normalize_logl:
+                print("Log-likelihood terms", obs_data.fit_data, "normalized by their number of points (-normLogL)")
+            # the .camera file gives the P_0m of the data, a P_0m fixed in the prior would only change the simulated magnitudes
+            if getattr(obs_data, "camera_file", "") and 'P_0m' in fixed_values and fixed_values['P_0m'] != obs_data.P_0m:
+                print(f"NOTE: P_0m fixed in the prior ({fixed_values['P_0m']} W) replaced by the one of the .camera file ({obs_data.P_0m} W)")
+                fixed_values['P_0m'] = obs_data.P_0m
 
             # update the log file with the error join out_folder,"log_"+base_name+".txt"
             log_file_path = os.path.join(out_folder, f"log_{base_name}.txt")
@@ -7778,6 +8004,14 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
     else:
         wake_data_present = False
         print("  Wake data : False")
+    print("  Data in the log-likelihood:", getattr(obs_data, "fit_data", "auto"))
+    print("  Log-likelihood normalized by number of points (-normLogL):", getattr(obs_data, "normalize_logl", False))
+    if getattr(obs_data, "camera_file", ""):
+        print("  Camera file:", obs_data.camera_file)
+        print("  Stations lum:", list(np.unique(obs_data.stations_lum)), "P_0m:", obs_data.P_0m, "fps_lum:",
+              np.unique(obs_data.fps_lum_arr) if obs_data.fps_lum_arr is not None else obs_data.fps_lum)
+        print("  Stations lag:", list(np.unique(obs_data.stations_lag)) if obs_data.has_lag else "none (lag not fitted)",
+              "fps_lag:", obs_data.fps_lag)
     # Close the Logger to ensure everything is written to the file STOP COPY in TXT file
     sys.stdout.close()
     # Reset sys.stdout to its original value if needed
@@ -8265,6 +8499,418 @@ def readSimParams(file_path, user_inputs=None, object_meteor=None):
     return noise_lag_prior, noise_lum_prior, noise_wake_prior, fps, P_0m
 
 
+###############################################################################
+# Generate .prior/.extraprior files from a MetSim fit .json
+###############################################################################
+
+# Usual lines of the .prior files in the priors folder, used when no template .prior is given.
+# x0 is replaced by the json value, nan,nan gives a range of orders of magnitude around it (log) or x0/2-2*x0.
+# Each group is written only if active in the json (erosion_on, erosion change height, disruption_on).
+JSON_DEFAULT_PRIOR_LINES = [
+    ("main", "v_init,500,x0,norm"),
+    ("main", "zenith_angle,nan,fix"),
+    ("main", "m_init,nan,nan,log"),
+    ("main", "rho,100,4000"),
+    ("main", "sigma,0.001/1e6,0.05/1e6"),
+    ("erosion", "erosion_height_start,x0-100-(h_beg-h_peak)/2,x0+100+(h_beg-h_peak)/2"),
+    ("erosion", "erosion_coeff,0.0,1e-6,log"),
+    ("erosion", "erosion_mass_index,1,3"),
+    ("erosion", "erosion_mass_min,5e-12,1e-9,log"),
+    ("erosion", "erosion_mass_max,1e-10,1e-7,log"),
+    ("change", "erosion_height_change,np.minimum(h_end-100,x0-1000),np.maximum(h_beg+100,x0+1000)"),
+    ("change", "erosion_rho_change,100,4000"),
+    ("change", "erosion_sigma_change,0.001/1e6,0.05/1e6"),
+    ("change", "erosion_coeff_change,0.0,1e-6,log"),
+    ("disruption", "compressive_strength,0.1,100000,log"),
+    ("disruption", "disruption_erosion_coeff,0.0,100e-6,log"),
+    ("disruption", "disruption_mass_index,1,3"),
+    ("disruption", "disruption_mass_min_ratio,0.00001,0.5,log"),
+    ("disruption", "disruption_mass_max_ratio,0.00001,0.5,log"),
+    ("disruption", "disruption_mass_grain_ratio,0,1"),
+    ("noise", "noise_lag,10,n_lag0,invgamma"),
+    ("noise", "noise_lum,5,n_lum0,invgamma"),
+]
+
+# json values that are fixed if they differ from the value the run would use, when not in the template
+JSON_SETTABLE_KEYS = [
+    "v_init", "zenith_angle", "m_init", "rho", "sigma", "shape_factor", "gamma", "rho_grain", "lum_eff_type",
+    "lum_eff", "h_init", "dt", "erosion_on", "erosion_bins_per_10mass", "erosion_grain_distribution",
+    "erosion_height_start", "erosion_coeff", "erosion_mass_index", "erosion_mass_min", "erosion_mass_max",
+    "erosion_height_change", "erosion_rho_change", "erosion_sigma_change", "erosion_coeff_change",
+    "disruption_on", "compressive_strength", "disruption_erosion_coeff", "disruption_mass_index",
+    "disruption_mass_min_ratio", "disruption_mass_max_ratio", "disruption_mass_grain_ratio",
+]
+
+# Usual ranges of the fragmentation parameters in the .extraprior files (height is x0 +/- 3 km, number fixed)
+JSON_DEFAULT_FRAG_RANGES = {
+    "mass_percent": "10,100",
+    "sigma": "0.001/1e6,0.05/1e6",
+    "gamma": "0.4,2",
+    "erosion_coeff": "nan,nan,log",
+    "grain_mass_min": "nan,nan,log",
+    "grain_mass_max": "nan,nan,log",
+    "mass_index": "1,3",
+}
+
+# Inputs of each MetSim fragmentation type (the other keys of the json entries are outputs)
+JSON_FRAG_FIELDS = {
+    "M": ["height", "sigma", "erosion_coeff", "grain_mass_min", "grain_mass_max", "mass_index"],
+    "A": ["height", "sigma", "gamma"],
+    "F": ["height", "number", "mass_percent", "sigma"],
+    "EF": ["height", "number", "mass_percent", "sigma", "erosion_coeff", "grain_mass_min", "grain_mass_max", "mass_index"],
+    "D": ["height", "mass_percent", "grain_mass_min", "grain_mass_max", "mass_index"],
+}
+
+# Required by appendExtraPriorsToBounds, if None in the json they get the main body value (or 2.0 for the mass index)
+JSON_FRAG_REQUIRED = {
+    "M": ["erosion_coeff"], "A": ["sigma", "gamma"], "F": ["number", "mass_percent", "sigma"],
+    "EF": ["number", "mass_percent", "erosion_coeff", "grain_mass_min", "grain_mass_max", "mass_index"],
+    "D": ["mass_percent", "grain_mass_min", "grain_mass_max", "mass_index"],
+}
+JSON_FRAG_MAIN_VALUE = {"sigma": "sigma", "gamma": "gamma", "erosion_coeff": "erosion_coeff",
+                        "grain_mass_min": "erosion_mass_min", "grain_mass_max": "erosion_mass_max"}
+
+
+def _fmtPriorValue(value):
+    """ Format a json value for a .prior file. """
+    if isinstance(value, (bool, np.bool_)):
+        return str(bool(value))
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        return f"{float(value):.10g}"
+    return str(value)
+
+
+def _isPriorNumber(value):
+    return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, (bool, np.bool_)) \
+        and np.isfinite(value)
+
+
+def _decadeRange(x0, n_decades):
+    """ Range of orders of magnitude around x0: 10^(floor(log10 x0)-n) to 10^(floor(log10 x0)+1+n). """
+    decade = np.floor(np.log10(x0))
+    return 10**(decade - n_decades), 10**(decade + 1 + n_decades)
+
+
+def _jsonPriorLine(name, rest, x0, n_decades=1):
+    """ Build one .prior/.extraprior line for a json value x0 from a template line.
+
+    Arguments:
+        name: [str] Parameter name.
+        rest: [list] Template fields after the name: min/sigma, max/mean, flags (e.g. ['0.0', '1e-6', 'log']).
+        x0: [float/bool/str] Value in the json (None if not in the json).
+
+    Keyword arguments:
+        n_decades: [int] Orders of magnitude below and above the decade of x0 for a nan,nan log range.
+
+    Return:
+        line: [str] Line for the prior file.
+    """
+    rest = [r.strip() for r in rest]
+    template = ",".join([name] + rest)
+    if x0 is None:
+        if "x0" in template:
+            print(f"WARNING: {name} is not in the json, x0 cannot be replaced in '{template}'")
+        return template
+    if "fix" in rest:
+        return f"{name},{_fmtPriorValue(x0)},fix"
+    if not _isPriorNumber(x0):
+        print(f"WARNING: {name}={x0} in the json is not a number, fixed to it instead of '{template}'")
+        return f"{name},{_fmtPriorValue(x0)},fix"
+
+    min_s = rest[0] if len(rest) > 0 and rest[0] else "nan"
+    max_s = rest[1] if len(rest) > 1 and rest[1] else "nan"
+    flags = [f for f in rest[2:] if f]
+    flag_s = "".join("," + f for f in flags)
+    x0_s = _fmtPriorValue(x0)
+
+    def sub(expr):
+        return re.sub(r"\bx0\b", x0_s, expr)
+
+    # norm/invgamma: (sigma or alpha, mean or mode), the mean/mode is the json value if not given
+    if "norm" in flags or "invgamma" in flags:
+        max_s = x0_s if max_s.lower() == "nan" else sub(max_s)
+        return f"{name},{sub(min_s)},{max_s}{flag_s}"
+
+    is_log = "log" in flags
+    if is_log and x0 <= 0:
+        print(f"NOTE: {name}={x0} in the json cannot have a log range, fixed to it")
+        return f"{name},{x0_s},fix"
+
+    if min_s.lower() == "nan" and max_s.lower() == "nan":
+        if x0 == 0:
+            print(f"NOTE: {name}=0 in the json, no range around it, fixed to it")
+            return f"{name},{x0_s},fix"
+        lo, hi = _decadeRange(x0, n_decades) if is_log else sorted([x0/2, 2*x0])
+        return f"{name},{_fmtPriorValue(lo)},{_fmtPriorValue(hi)}{flag_s}"
+
+    min_s, max_s = sub(min_s), sub(max_s)
+    # numeric range (no data dependent symbols like h_beg): make sure it contains the json value
+    try:
+        lo = float(eval(min_s, {"__builtins__": {}, "np": np}, {}))
+        hi = float(eval(max_s, {"__builtins__": {}, "np": np}, {}))
+    except Exception:
+        return f"{name},{min_s},{max_s}{flag_s}"
+    lo, hi = min(lo, hi), max(lo, hi)
+    lo_check = 1e-12 if (is_log and lo <= 0) else lo
+    if lo_check <= x0 <= hi:
+        return f"{name},{min_s},{max_s}{flag_s}"
+    # recentre the range on the json value keeping its width (its orders of magnitude for log)
+    # a linear range over orders of magnitude (e.g. grain masses 1e-4 to 1e3 without log) is recentred in decades too
+    if is_log or (lo > 0 and hi/lo >= 100):
+        half_decades = 0.5*np.log10(hi/lo_check)
+        lo, hi = x0/10**half_decades, x0*10**half_decades
+    else:
+        half_width = 0.5*(hi - lo)
+        lo, hi = x0 - half_width, x0 + half_width
+        if lo_check >= 0 and lo < 0:
+            lo = 0.0
+        if name == "mass_percent":
+            hi = min(hi, 100.0)
+    print(f"NOTE: {name}={x0_s} of the json outside [{min_s}, {max_s}], range recentred on it: [{_fmtPriorValue(lo)}, {_fmtPriorValue(hi)}]")
+    return f"{name},{_fmtPriorValue(lo)},{_fmtPriorValue(hi)}{flag_s}"
+
+
+def _readPriorTemplate(file_path):
+    """ Read the lines of a .prior template as [(name, rest_fields, comment), ...]. """
+    lines = []
+    with open(file_path, "r") as f:
+        for line in f:
+            raw, _, comment = line.strip().partition("#")
+            raw = raw.strip()
+            if not raw:
+                continue
+            parts = splitTopLevelCommas(raw)
+            lines.append((parts[0].strip(), parts[1:], comment.strip()))
+    return lines
+
+
+def _readExtraPriorTemplate(file_path):
+    """ Read the blocks of an .extraprior template as [(frag_type, [(name, rest_fields, comment), ...]), ...]. """
+    blocks = []
+    with open(file_path, "r") as f:
+        for line in f:
+            raw, _, comment = line.strip().partition("#")
+            raw = raw.strip()
+            if not raw:
+                continue
+            if raw.startswith("- "):
+                blocks.append((raw[2:].strip(), []))
+                continue
+            if not blocks:
+                print(f"WARNING: line '{raw}' before any '- TYPE' in {file_path}, skipped")
+                continue
+            parts = splitTopLevelCommas(raw)
+            blocks[-1][1].append((parts[0].strip(), parts[1:], comment.strip()))
+    return blocks
+
+
+def _jsonRunDefaults(json_data):
+    """ Value of each settable parameter the run would use if it is not in the prior file. """
+    defaults = dict(Constants().__dict__)
+    # set by setupDirAndRunDynesty / loadPriorsAndGenerateBounds / constructConstants
+    defaults.update({
+        "disruption_on": False, "lum_eff_type": 5, "rho_grain": 3000, "erosion_height_change": 1,
+        "dt": 0.01 if json_data.get("v_init", 30000) < 30000 else 0.005,
+        # the second stage inherits the first one when not in the prior
+        "erosion_coeff_change": json_data.get("erosion_coeff"), "erosion_rho_change": json_data.get("rho"),
+        "erosion_sigma_change": json_data.get("sigma"),
+    })
+    return defaults
+
+
+def _sameValue(a, b):
+    if _isPriorNumber(a) and _isPriorNumber(b):
+        return bool(np.isclose(a, b, rtol=1e-9, atol=0))
+    return a == b
+
+
+def generatePriorsFromMetSimJSON(json_path, template_prior="", template_extraprior="", output_dir=""):
+    """ Write a .prior and an .extraprior centered on the values of a MetSim fit .json.
+
+    The templates say which parameters are sampled and how, with the usual .prior syntax:
+        - 'name,nan,fix' or 'name,value,fix': fixed to the json value.
+        - 'name,nan,nan[,log]': range around the json value, orders of magnitude for log (1 below and 1 above its
+          decade, 2 for the grain masses), x0/2 to 2*x0 otherwise.
+        - 'name,min,max[,flags]': x0 in the expressions is the json value (e.g. 'rho,x0/2,x0*2' or
+          'erosion_coeff,x0/100,x0*100,log'), the data symbols (h_beg, h_end, h_peak, m_0, ...) can still be used.
+          A numeric range that does not contain the json value is recentred on it (same width or decades).
+        - norm/invgamma: the mean/mode is the json value if nan.
+        - Template lines of parameters not in the json (e.g. noise_lag) are copied as they are.
+    Without template the usual lines of the priors folder are used (JSON_DEFAULT_PRIOR_LINES), only for the
+    active parts of the json (erosion, erosion change, disruption). Json values not in the template that
+    differ from the value the run would use anyway are fixed (so the run reproduces the json). P_0m is not
+    written: it belongs to the data (camera), not to the model.
+
+    The .extraprior has one block for each json fragmentation entry. Without template: height +/- 3 km (not
+    beyond the middle to the next fragmentation height), number fixed and the usual ranges of the priors
+    folder for the rest (JSON_DEFAULT_FRAG_RANGES). With a template the k-th block of a type is used for the
+    k-th json entry of that type (the last block of the type for the following ones), its parameters not in
+    the block are fixed to the json value, and template blocks beyond the json entries of their type are added
+    as new fragmentations. The .extraprior is always written (empty without fragmentation) so no other
+    .extraprior is picked up from the observation folder.
+
+    Arguments:
+        json_path: [str] Path to the MetSim fit .json.
+
+    Keyword arguments:
+        template_prior: [str] Template .prior file. Empty string for the default lines.
+        template_extraprior: [str] Template .extraprior file. Empty string for the default ranges.
+        output_dir: [str] Folder of the generated files. Empty string for the folder of the json.
+
+    Return:
+        prior_path, extraprior_path: [str] Paths of the generated files.
+    """
+    with open(json_path, "r") as f:
+        json_data = json.load(f)
+
+    out_dir = output_dir or os.path.dirname(os.path.abspath(json_path))
+    os.makedirs(out_dir, exist_ok=True)
+    stem = os.path.splitext(os.path.basename(json_path))[0]
+    prior_path = os.path.join(out_dir, stem + ".prior")
+    extraprior_path = os.path.join(out_dir, stem + ".extraprior")
+    for template in (template_prior, template_extraprior):
+        if template and os.path.abspath(template) in (os.path.abspath(prior_path), os.path.abspath(extraprior_path)):
+            raise ValueError(f"The template {template} would be overwritten by the generated file, rename it")
+
+    print(f"\nGenerating the prior files from the MetSim json {json_path}")
+    run_defaults = _jsonRunDefaults(json_data)
+    erosion_on = bool(json_data.get("erosion_on", True))
+    change_active = erosion_on and _isPriorNumber(json_data.get("erosion_height_change")) and json_data["erosion_height_change"] > 1
+    disruption_on = bool(json_data.get("disruption_on", False))
+    group_active = {"main": True, "noise": True, "erosion": erosion_on, "change": change_active, "disruption": disruption_on}
+
+    ### .prior ###
+    if template_prior:
+        template_lines = _readPriorTemplate(template_prior)
+    else:
+        template_lines = []
+        for group, line in JSON_DEFAULT_PRIOR_LINES:
+            if group_active[group]:
+                parts = splitTopLevelCommas(line)
+                template_lines.append((parts[0], parts[1:], ""))
+
+    prior_lines = []
+    in_prior = set()
+    for name, rest, comment in template_lines:
+        if name in in_prior:
+            continue
+        in_prior.add(name)
+        x0 = json_data.get(name)
+        line = _jsonPriorLine(name, rest, x0)
+        prior_lines.append(line + (f"\t\t# {comment}" if comment else ""))
+
+    # json values not in the template: fix them if the run would use another value
+    not_written = []
+    for name in JSON_SETTABLE_KEYS:
+        if name in in_prior or name not in json_data or json_data[name] is None:
+            continue
+        x0 = json_data[name]
+        group = next((g for g, line in JSON_DEFAULT_PRIOR_LINES if line.split(",")[0] == name), "main")
+        if not group_active[group]:
+            continue
+        if name == "lum_eff" and json_data.get("lum_eff_type", 0) != 0:
+            # constant luminous efficiency only used with lum_eff_type 0
+            continue
+        # v_init, zenith_angle and m_init would come from the data
+        if name in ("v_init", "zenith_angle", "m_init") or not _sameValue(x0, run_defaults.get(name)):
+            prior_lines.append(f"{name},{_fmtPriorValue(x0)},fix\t\t# from the json (run default {_fmtPriorValue(run_defaults.get(name))})")
+        else:
+            not_written.append(name)
+    # kill velocity of the fit: the run computes one from the data that can stop strongly decelerating fireballs
+    # before their last observed points (e.g. 6 km/s vs 3 km/s of the fit), then the json fit itself is rejected
+    if _isPriorNumber(json_data.get("v_kill")) and "v_kill" not in in_prior:
+        prior_lines.append(f"v_kill,{_fmtPriorValue(json_data['v_kill'])},fix\t\t# from the json (the run computes it from the data otherwise)")
+    if not erosion_on:
+        print("NOTE: erosion_on is False in the json, the erosion parameters are not written")
+
+    header = [f"# Generated by DynestyMetSim.py from {os.path.abspath(json_path)}",
+              f"# on {datetime.datetime.now():%Y-%m-%d %H:%M}, template: {template_prior or 'usual lines of the priors folder'}",
+              "# name var, min/sigma/alpha, max/mean/mode, options (see the .prior files in the priors folder)"]
+    if "P_0m" in json_data:
+        header.append(f"# P_0m,{_fmtPriorValue(json_data['P_0m'])},fix\t\t# P_0m of the json, not set: given by the camera/data (uncomment to force it)")
+    if not_written:
+        header.append("# Same as the run default, not written: " + ", ".join(not_written))
+    with open(prior_path, "w") as f:
+        f.write("\n".join(header + [""] + prior_lines) + "\n")
+    print(f"Prior file written: {prior_path}")
+    for line in prior_lines:
+        print("   ", line)
+
+    ### .extraprior ###
+    entries = json_data.get("fragmentation_entries") or []
+    if entries and not json_data.get("fragmentation_on", True):
+        print("NOTE: fragmentation_on is False in the json, the fragmentation entries are not used")
+        entries = []
+    template_blocks = _readExtraPriorTemplate(template_extraprior) if template_extraprior else []
+    blocks_by_type = defaultdict(list)
+    for frag_type, lines in template_blocks:
+        blocks_by_type[frag_type].append(lines)
+
+    frag_heights = [e.get("height") for e in entries if _isPriorNumber(e.get("height"))]
+    extra_lines = []
+    type_count = defaultdict(int)
+    for entry in entries:
+        frag_type = entry.get("frag_type")
+        if frag_type not in JSON_FRAG_FIELDS:
+            print(f"WARNING: unknown fragmentation type {frag_type} in the json, skipped")
+            continue
+        if entry.get("upward_only"):
+            print(f"WARNING: {frag_type} at {entry.get('height')} m is upward only in the json, not supported by the prior files")
+        k = type_count[frag_type]
+        type_count[frag_type] += 1
+        template_block = blocks_by_type[frag_type][min(k, len(blocks_by_type[frag_type]) - 1)] if blocks_by_type[frag_type] else None
+        template_fields = {name: rest for name, rest, _ in (template_block or [])}
+
+        extra_lines.append(f"- {frag_type}")
+        for field in JSON_FRAG_FIELDS[frag_type]:
+            x0 = entry.get(field)
+            if x0 is None and field in JSON_FRAG_REQUIRED[frag_type]:
+                # MetSim uses the main body value (mass index 2.0) when not given
+                x0 = {"number": 1, "mass_percent": 100, "mass_index": 2.0}.get(field, json_data.get(JSON_FRAG_MAIN_VALUE.get(field)))
+            if field in template_fields:
+                extra_lines.append(_jsonPriorLine(field, template_fields[field], x0, n_decades=2 if "grain_mass" in field else 1))
+            elif x0 is None:
+                continue
+            elif template_block is not None or field == "number" or entry.get(field) is None:
+                # not in the template block, number, or a required value filled from the main body: fixed
+                extra_lines.append(f"{field},{_fmtPriorValue(x0)},fix")
+            elif field == "height":
+                # +/- 3 km, not beyond the middle to the closest other fragmentation heights
+                lower = [h for h in frag_heights if h < x0 - 1]
+                upper = [h for h in frag_heights if h > x0 + 1]
+                lo = max(x0 - 3000, (x0 + max(lower))/2) if lower else x0 - 3000
+                hi = min(x0 + 3000, (x0 + min(upper))/2) if upper else x0 + 3000
+                extra_lines.append(f"height,{_fmtPriorValue(lo)},{_fmtPriorValue(hi)}")
+            else:
+                extra_lines.append(_jsonPriorLine(field, splitTopLevelCommas(JSON_DEFAULT_FRAG_RANGES[field]), x0,
+                                                  n_decades=2 if "grain_mass" in field else 1))
+        # template lines of parameters that are not inputs of this type are copied
+        for name, rest, _ in (template_block or []):
+            if name not in JSON_FRAG_FIELDS[frag_type]:
+                extra_lines.append(",".join([name] + rest))
+
+    # template blocks beyond the json entries of their type: new fragmentations
+    for frag_type, blocks in blocks_by_type.items():
+        for lines in blocks[type_count[frag_type]:]:
+            print(f"Template {frag_type} block beyond the json fragmentations of this type: added as a new fragmentation")
+            extra_lines.append(f"- {frag_type}")
+            extra_lines.extend(",".join([name] + rest) for name, rest, _ in lines)
+
+    header = [f"# Generated by DynestyMetSim.py from {os.path.abspath(json_path)}",
+              f"# on {datetime.datetime.now():%Y-%m-%d %H:%M}, template: {template_extraprior or 'usual ranges of the priors folder'}"]
+    if not extra_lines:
+        header.append("# No fragmentation in the json: empty on purpose (no other .extraprior is used)")
+    with open(extraprior_path, "w") as f:
+        f.write("\n".join(header + [""] + extra_lines) + "\n")
+    print(f"Extraprior file written: {extraprior_path}")
+    for line in extra_lines:
+        print("   ", line)
+
+    return prior_path, extraprior_path
+
+
 def findWakeSignalExtent(x, y, peak_fraction=0.05, buffer_m=20.0,
                              smooth_window=7, min_tail_points=10):
                 # fit smooth gaussian to wake profile find cut off for noise
@@ -8624,7 +9270,7 @@ class autoSetupDynestyFiles:
 
     def __init__(self, input_dir_or_file, prior_file="", resume=False, output_dir="", use_all_cameras=False,
                  pick_position=0, extraprior_file="", noise_wake_limit=-100, region_method="threshold",
-                 sampler=None, lum_noise_method="auto", force_wake=False):
+                 sampler=None, lum_noise_method="auto", force_wake=False, camera_file=""):
         """ Initialize the autoSetupDynestyFiles class.
 
         Arguments:
@@ -8643,7 +9289,11 @@ class autoSetupDynestyFiles:
             lum_noise_method: [str] 'auto', 'snr' or 'scatter', how to estimate noise_lum (see ObservationData).
             force_wake: [bool] Compute the wake heights from the main trajectory, mapping the wid site IDs to
                 the stations at the same site, instead of needing a pickle with the wid site IDs. False by default.
+            camera_file: [str] Path to a .camera file or to a folder with one. If empty (default) the first
+                .camera file in the folder of the observation is used if present, otherwise the cameras are
+                picked as before.
         """
+        self.camera_file = camera_file
         self.input_dir_or_file = input_dir_or_file
         self.prior_file = prior_file
         self.resume = resume
@@ -9016,9 +9666,15 @@ class autoSetupDynestyFiles:
                 # default
                 prior_path = ""
 
+        # .camera file: given path (file or folder), else the first one in the folder of the observation file(s)
+        first_input = input_file[0] if isinstance(input_file, list) else input_file
+        camera_file = findCameraFile(self.camera_file, os.path.dirname(first_input))
+        if camera_file:
+            print(f"Using camera file: {camera_file}")
+
         observation_instance = ObservationData(input_file, self.use_all_cameras, lag_noise_prior,
             lum_noise_prior, noise_wake_prior, fps_prior, P_0m_prior, self.pick_position, prior_path,
-            lum_noise_method=self.lum_noise_method)
+            lum_noise_method=self.lum_noise_method, camera_file=camera_file)
 
         if observation_instance.is_usg:
             # USG light curves have no wake data
@@ -9897,6 +10553,32 @@ def computeWakeLogLikelihood(simulation_results, wake_data, obs_metsim_obj,
             "n_points": int(tot_num_values), "per_height": per_height}
 
 
+def logLNormalizedWeights(n_points):
+    """ Weights of the log-likelihood terms normalized by their number of points (-normLogL).
+
+    Each term k gets N_ref/N_k with N_ref the mean number of points of the terms with data: every data type has
+    the same total weight and the sum of the weighted points stays the total number of points, so the posterior
+    width is not inflated as with a plain 1/N_k.
+
+    Arguments:
+        n_points: [list] Number of finite points of each term.
+
+    Return:
+        weights: [list] Weight of each term (0 for terms without points).
+    """
+    used = [n for n in n_points if n > 0]
+    if not used:
+        return [0.0 for _ in n_points]
+    n_ref = np.mean(used)
+    return [n_ref/n if n > 0 else 0.0 for n in n_points]
+
+
+def logLNormalizedSum(terms):
+    """ Sum of (log_likelihood, n_points) terms weighted with logLNormalizedWeights. """
+    weights = logLNormalizedWeights([n for _, n in terms])
+    return float(sum(w*logl for (logl, _), w in zip(terms, weights) if w > 0))
+
+
 def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20, wake_data=None):
     """ Calculate the log-likelihood for Dynesty.
 
@@ -10052,8 +10734,22 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
 
         # all simulated time is the time_arr subtract the first time of the simulation
         all_simulated_time = simulation_results.time_arr- simulated_time[0]#
+        fps_lum_arr = getattr(obs_metsim_obj, "fps_lum_arr", None)
+        if fps_lum_arr is not None:
+            # .camera file: each luminosity point with the fps of its camera, integrate the frames longer than
+            # the simulation time step and interpolate the others
+            fps_lum_arr = np.asarray(fps_lum_arr, dtype=float)
+            simulated_lc_intensity = np.interp(obs_metsim_obj.height_lum,
+                                               np.flip(simulation_results.leading_frag_height_arr),
+                                               np.flip(simulation_results.luminosity_arr))
+            integrate_mask = (1/fps_lum_arr) > simulation_results.const.dt
+            if np.any(integrate_mask):
+                integrated_lum, _ = integrateLuminosity(all_simulated_time, obs_metsim_obj.time_lum[integrate_mask],
+                    simulation_results.luminosity_arr, simulation_results.const.dt, fps_lum_arr[integrate_mask], obs_metsim_obj.P_0m)
+                # frames after the end of the simulation emit no light (0 W)
+                simulated_lc_intensity[integrate_mask] = np.nan_to_num(integrated_lum, nan=0.0)
         # find the integral of the luminosity in time in between FPS but not valid for CAMO narrowfield cameras as there is no smearing becuse it follows the meteor
-        if (1/obs_metsim_obj.fps_lum > simulation_results.const.dt): # and (not any('1T' in station for station in obs_metsim_obj.stations_lum) or not any('2T' in station for station in obs_metsim_obj.stations_lum)): # FPS is lower than the simulation time step need to integrate the luminosity
+        elif (1/obs_metsim_obj.fps_lum > simulation_results.const.dt): # and (not any('1T' in station for station in obs_metsim_obj.stations_lum) or not any('2T' in station for station in obs_metsim_obj.stations_lum)): # FPS is lower than the simulation time step need to integrate the luminosity
             simulated_lc_intensity, _ = integrateLuminosity(all_simulated_time,obs_metsim_obj.time_lum,simulation_results.luminosity_arr,simulation_results.const.dt,obs_metsim_obj.fps_lum,obs_metsim_obj.P_0m)
             # frames after the simulation ended are NaN: the meteor emits no light there (0 W), so they must be
             # penalized, otherwise np.nansum drops them and simulations that end early are rewarded
@@ -10111,6 +10807,26 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
     # plt.show()
 
     ### Log Likelihood ###
+
+    if getattr(obs_metsim_obj, "normalize_logl", False):
+        # each data type (lum, lag, wake) weighted by N_ref/N_k so all have the same weight whatever their number of points
+        terms = []
+        if fit_lum:
+            residual_lum = obs_metsim_obj.luminosity - simulated_lc_intensity
+            terms.append((np.nansum(-0.5*np.log(2*np.pi*obs_metsim_obj.noise_lum**2) - 0.5/(obs_metsim_obj.noise_lum**2)*residual_lum**2),
+                          np.sum(np.isfinite(residual_lum))))
+        if fit_lag:
+            residual_lag = obs_metsim_obj.lag - lag_sim
+            terms.append((np.nansum(-0.5*np.log(2*np.pi*obs_metsim_obj.noise_lag**2) - 0.5/(obs_metsim_obj.noise_lag**2)*residual_lag**2),
+                          np.sum(np.isfinite(residual_lag))))
+        if flag_wake:
+            if tot_num_values <= 0:
+                return -np.inf
+            terms.append((log_likelihood_wake, tot_num_values))
+        log_likelihood_tot = logLNormalizedSum(terms)
+        if not np.isfinite(log_likelihood_tot):
+            return -np.inf
+        return log_likelihood_tot
 
     log_likelihood_tot = 0.0
     n_lum_lag = 0
@@ -10389,9 +11105,10 @@ if __name__ == "__main__":
     ### COMMAND LINE ARGUMENTS
     arg_parser = argparse.ArgumentParser(description="Run dynesty with optional .prior file.")
 
-    arg_parser.add_argument('input_dir', metavar='INPUT_PATH', type=str,
+    arg_parser.add_argument('input_dir', metavar='INPUT_PATH', type=str, nargs='?', default="",
         help="Path to walk and find .pickle files and USG .txt files (with 'usg' in the name) or specific single file .pickle, .json or USG .txt file."
-        "If you want multiple specific folder or files just divided them by ',' in between.")
+        "If you want multiple specific folder or files just divided them by ',' in between. "
+        "Can be left out with --metsim_json to only generate the prior files.")
 
     arg_parser.add_argument('--output_dir', metavar='OUTPUT_DIR', type=str,
         default=r"",
@@ -10474,11 +11191,32 @@ if __name__ == "__main__":
     arg_parser.add_argument('--nlive', metavar='NLIVE', type=int, default=None,
         help="Number of live points. Default = sampler default (dynesty 500, nautilus 2000).")
 
+    arg_parser.add_argument('-normLogL', '--normalize_logl', action="store_true",
+        help="Normalize the log-likelihood terms used (lum, lag, wake) by their number of points: each term k is weighted "
+        "by N_ref/N_k with N_ref the mean number of points of the terms used, so every data type has the same weight "
+        "whatever its number of points (the total number of points, and so the posterior width, is kept). "
+        "Without it lum and lag are not weighted and the wake is weighted by (N_lum+N_lag)/N_wake.")
+
+    arg_parser.add_argument('--camera', metavar='CAMERA', type=str, default="",
+        help="Path to a .camera file, or to a folder with one, giving for each station ID its P_0m, fps and "
+        "data (lum, lag, lum,lag or none). Stations not in it are not used. If empty, the first .camera file in "
+        "the folder of the observation is used if present, otherwise the cameras are picked as before (EMCCD/CAMO rules).")
+
+    arg_parser.add_argument('--metsim_json', metavar='METSIM_JSON', type=str, default="",
+        help="Path to a MetSim fit .json: generate a <json name>.prior (and .extraprior, always written so no local "
+        ".extraprior is picked up) next to it centered on the json values and use them. --prior and --extraprior "
+        "become templates: 'fix' keeps the json value, 'nan' gives the default range around it, x0 in an expression "
+        "is the json value (e.g. erosion_coeff,x0/10,x0*10,log). Without templates the usual ranges of the priors "
+        "folder are used. Values not in the templates that differ from the run default are fixed to the json value.")
+
     # Optional: suppress warnings
     # warnings.filterwarnings('ignore')
 
     # Parse
     cml_args = arg_parser.parse_args()
+
+    if cml_args.input_dir == "" and cml_args.metsim_json == "":
+        arg_parser.error("INPUT_PATH is required (it can be left out only with --metsim_json)")
 
     # check if the pick position is between 0 and 1
     if cml_args.pick_pos < 0 or cml_args.pick_pos > 1:
@@ -10490,6 +11228,8 @@ if __name__ == "__main__":
                           use_wake_data=cml_args.use_wake_data, noise_wake_limit=cml_args.noise_wake_limit, region_method=cml_args.region_method,
                           priorFile_to_update_with_posteriors=cml_args.priorposteriorupdate, print_progress=cml_args.print_progress,
                           sampler=cml_args.sampler, n_live=cml_args.nlive, fit_data=cml_args.fit_data,
-                          lum_noise_method=cml_args.lum_noise_method, force_wake=cml_args.force_wake)
+                          lum_noise_method=cml_args.lum_noise_method, force_wake=cml_args.force_wake,
+                          normalize_logl=cml_args.normalize_logl, camera_file=cml_args.camera,
+                          metsim_json=cml_args.metsim_json)
 
     print("\nDONE: Completed processing of all files in the input directory.\n")

@@ -21,7 +21,7 @@ if __name__ == "__main__":
         help="Path to walk and find .pickle file or specific single file .pickle or .json file divided by ',' in between.")
     
     arg_parser.add_argument('--output_dir', metavar='OUTPUT_DIR', type=str,
-        default="", # C:\Users\maxiv\Documents\UWO\Papers\0.4)Wake\Jessica_flare\20251001_060203_output_magbump\20251001_060203_updatedPriors
+        default=r"", # C:\Users\maxiv\Documents\UWO\Papers\0.4)Wake\Jessica_flare\20251001_060203_output_magbump\20251001_060203_updatedPriors
         help="Where to store results. If empty, store next to each .dynesty.")
     
     arg_parser.add_argument('--prior', metavar='PRIOR', type=str,
@@ -39,7 +39,7 @@ if __name__ == "__main__":
         action="store_true")
 
     arg_parser.add_argument('--metsim_json', metavar='METSIM_JSON', type=str, 
-                            default="",
+                            default=r"",
         help="Path to a MetSim fit .json: generate a <json name>.prior (and .extraprior, always written so no local "
         ".extraprior is picked up) next to it centered on the json values and use them. --prior and --extraprior "
         "become templates: 'fix' keeps the json value, 'nan' gives the default range around it, x0 in an expression "

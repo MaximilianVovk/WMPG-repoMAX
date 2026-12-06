@@ -8049,6 +8049,14 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
             shutil.copy(report_txt, out_folder)
             print("report file copied to output folder:", report_txt_in_output_path)
 
+    camera_file = getattr(obs_data, "camera_file", "")
+    if camera_file and os.path.isfile(camera_file):
+        # copy the .camera file to the output folder if not already there
+        camera_file_output = os.path.join(out_folder, os.path.basename(camera_file))
+        if not os.path.exists(camera_file_output):
+            shutil.copy(camera_file, out_folder)
+            print("camera file copied to output folder:", camera_file_output)
+
     update_priors_with_posteriors = False
     if priorFile_to_update_with_posteriors != '':
         update_priors_with_posteriors = True
@@ -8780,6 +8788,9 @@ def generatePriorsFromMetSimJSON(json_path, template_prior="", template_extrapri
     change_active = erosion_on and _isPriorNumber(json_data.get("erosion_height_change")) and json_data["erosion_height_change"] > 1
     disruption_on = bool(json_data.get("disruption_on", False))
     group_active = {"main": True, "noise": True, "erosion": erosion_on, "change": change_active, "disruption": disruption_on}
+    # manual fit with fragmentations: wide log-uniform noise priors instead of the invgamma around the data noise
+    has_frag = bool(json_data.get("fragmentation_entries")) and json_data.get("fragmentation_on", True)
+    frag_noise_lines = {"noise_lag": "noise_lag,1,1000,log", "noise_lum": "noise_lum,low_lum/100,low_lum*100,log"}
 
     ### .prior ###
     if template_prior:
@@ -8788,8 +8799,19 @@ def generatePriorsFromMetSimJSON(json_path, template_prior="", template_extrapri
         template_lines = []
         for group, line in JSON_DEFAULT_PRIOR_LINES:
             if group_active[group]:
+                if has_frag and group == "noise":
+                    line = frag_noise_lines.get(line.split(",")[0], line)
                 parts = splitTopLevelCommas(line)
                 template_lines.append((parts[0], parts[1:], ""))
+    if has_frag:
+        # also added when the template does not have them (a template that has them keeps its own lines)
+        template_names = {name for name, _, _ in template_lines}
+        for name, line in frag_noise_lines.items():
+            if name not in template_names:
+                parts = splitTopLevelCommas(line)
+                template_lines.append((parts[0], parts[1:], "json with fragmentation_entries"))
+        print("NOTE: fragmentation_entries in the json, noise priors:", ", ".join(
+            next(",".join([n] + r) for n, r, _ in template_lines if n == name) for name in frag_noise_lines))
 
     prior_lines = []
     in_prior = set()

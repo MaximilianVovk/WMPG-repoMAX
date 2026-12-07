@@ -8788,9 +8788,12 @@ def generatePriorsFromMetSimJSON(json_path, template_prior="", template_extrapri
     change_active = erosion_on and _isPriorNumber(json_data.get("erosion_height_change")) and json_data["erosion_height_change"] > 1
     disruption_on = bool(json_data.get("disruption_on", False))
     group_active = {"main": True, "noise": True, "erosion": erosion_on, "change": change_active, "disruption": disruption_on}
-    # manual fit with fragmentations: wide log-uniform noise priors instead of the invgamma around the data noise
+    # manual fit with fragmentations: speed centered on the data v_0 (wider sigma) and wide log-uniform
+    # noise priors instead of the invgamma around the data noise
     has_frag = bool(json_data.get("fragmentation_entries")) and json_data.get("fragmentation_on", True)
-    frag_noise_lines = {"noise_lag": "noise_lag,1,1000,log", "noise_lum": "noise_lum,low_lum/100,low_lum*100,log"}
+    frag_noise_lines = {"v_init": "v_init,1000,v_0,norm",
+                        "noise_lag": "noise_lag,1,1000,log", 
+                        "noise_lum": "noise_lum,low_lum/100,low_lum*100,log"}
 
     ### .prior ###
     if template_prior:
@@ -8799,7 +8802,7 @@ def generatePriorsFromMetSimJSON(json_path, template_prior="", template_extrapri
         template_lines = []
         for group, line in JSON_DEFAULT_PRIOR_LINES:
             if group_active[group]:
-                if has_frag and group == "noise":
+                if has_frag:
                     line = frag_noise_lines.get(line.split(",")[0], line)
                 parts = splitTopLevelCommas(line)
                 template_lines.append((parts[0], parts[1:], ""))
@@ -8810,7 +8813,7 @@ def generatePriorsFromMetSimJSON(json_path, template_prior="", template_extrapri
             if name not in template_names:
                 parts = splitTopLevelCommas(line)
                 template_lines.append((parts[0], parts[1:], "json with fragmentation_entries"))
-        print("NOTE: fragmentation_entries in the json, noise priors:", ", ".join(
+        print("NOTE: fragmentation_entries in the json, speed and noise priors:", ", ".join(
             next(",".join([n] + r) for n, r, _ in template_lines if n == name) for name in frag_noise_lines))
 
     prior_lines = []

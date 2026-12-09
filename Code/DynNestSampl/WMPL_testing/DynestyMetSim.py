@@ -8734,6 +8734,44 @@ def _sameValue(a, b):
     return a == b
 
 
+def findMetSimJSON(input_files):
+    """ Find a MetSim fit .json in the folder of the observation file(s) that shares part of their name.
+
+    The shared part is the start of the file name up to the second '_' (e.g. 'EN040326_201155' for
+    'EN040326_201155_trajectory.pickle', matching 'EN040326_201155_sim_fit_latest.json'). Only .json files with
+    the MetSim fit constants (m_init, v_init, rho, sigma) are taken: one with 'latest' in its name if any
+    (e.g. '..._sim_fit_latest.json'), otherwise the first one in alphabetical order.
+
+    Arguments:
+        input_files: [str or list] Observation file path(s).
+
+    Return:
+        json_path: [str] Path of the MetSim fit .json, empty string if none.
+    """
+    if not isinstance(input_files, (list, tuple)):
+        input_files = [input_files]
+    for input_file in input_files:
+        folder = os.path.dirname(os.path.abspath(input_file))
+        stem = os.path.splitext(os.path.basename(input_file))[0]
+        prefix = "_".join(stem.split("_")[:2])
+        if not prefix or not os.path.isdir(folder):
+            continue
+        # a '_latest' fit (e.g. ..._sim_fit_latest.json) wins over the other fits
+        for f in sorted(os.listdir(folder), key=lambda name: ("latest" not in name.lower(), name)):
+            # case-insensitive (e.g. EN181125_040337_trajectory.pickle and en181125_040337_sim_fit_latest.json)
+            if not f.lower().endswith(".json") or prefix.lower() not in os.path.splitext(f)[0].lower():
+                continue
+            json_path = os.path.join(folder, f)
+            try:
+                with open(json_path, "r") as json_handle:
+                    json_data = json.load(json_handle)
+            except Exception:
+                continue
+            if isinstance(json_data, dict) and all(k in json_data for k in ("m_init", "v_init", "rho", "sigma")):
+                return json_path
+    return ""
+
+
 def generatePriorsFromMetSimJSON(json_path, template_prior="", template_extraprior="", output_dir=""):
     """ Write a .prior and an .extraprior centered on the values of a MetSim fit .json.
 
@@ -8748,8 +8786,8 @@ def generatePriorsFromMetSimJSON(json_path, template_prior="", template_extrapri
         - Template lines of parameters not in the json (e.g. noise_lag) are copied as they are.
     Without template the usual lines of the priors folder are used (JSON_DEFAULT_PRIOR_LINES), only for the
     active parts of the json (erosion, erosion change, disruption). Json values not in the template that
-    differ from the value the run would use anyway are fixed (so the run reproduces the json). P_0m is not
-    written: it belongs to the data (camera), not to the model.
+    differ from the value the run would use anyway are fixed (so the run reproduces the json). P_0m is fixed
+    to the json value so the data are converted as in the manual fit (a .camera file still has priority).
 
     The .extraprior has one block for each json fragmentation entry. Without template: height +/- 3 km (not
     beyond the middle to the next fragmentation height), number fixed and the usual ranges of the priors
@@ -8788,12 +8826,16 @@ def generatePriorsFromMetSimJSON(json_path, template_prior="", template_extrapri
     change_active = erosion_on and _isPriorNumber(json_data.get("erosion_height_change")) and json_data["erosion_height_change"] > 1
     disruption_on = bool(json_data.get("disruption_on", False))
     group_active = {"main": True, "noise": True, "erosion": erosion_on, "change": change_active, "disruption": disruption_on}
-    # manual fit with fragmentations: speed centered on the data v_0 (wider sigma) and wide log-uniform
-    # noise priors instead of the invgamma around the data noise
+    # manual fit with fragmentations: wide log-uniform noise priors instead of the invgamma around the data noise
     has_frag = bool(json_data.get("fragmentation_entries")) and json_data.get("fragmentation_on", True)
-    frag_noise_lines = {"v_init": "v_init,1000,v_0,norm",
-                        "noise_lag": "noise_lag,1,1000,log", 
+    frag_noise_lines = {"noise_lag": "noise_lag,1,1000,log",
                         "noise_lum": "noise_lum,low_lum/100,low_lum*100,log"}
+    # manual fit with fragmentations and no template .prior: speed centered on the data v_0, fixed density
+    # range and ablation coefficient, used as they are (not centered on / fixed to the json value)
+    frag_literal_lines = {"v_init": "v_init,1000,v_0,norm",
+                          "rho": "rho,1600,3500",
+                          "sigma": "sigma,0.005/1e6,fix"}
+    literal_names = set()
 
     ### .prior ###
     if template_prior:
@@ -8802,10 +8844,17 @@ def generatePriorsFromMetSimJSON(json_path, template_prior="", template_extrapri
         template_lines = []
         for group, line in JSON_DEFAULT_PRIOR_LINES:
             if group_active[group]:
+                comment = ""
                 if has_frag:
-                    line = frag_noise_lines.get(line.split(",")[0], line)
+                    name = line.split(",")[0]
+                    if name in frag_literal_lines:
+                        line = frag_literal_lines[name]
+                        literal_names.add(name)
+                        comment = "json with fragmentation_entries"
+                    else:
+                        line = frag_noise_lines.get(name, line)
                 parts = splitTopLevelCommas(line)
-                template_lines.append((parts[0], parts[1:], ""))
+                template_lines.append((parts[0], parts[1:], comment))
     if has_frag:
         # also added when the template does not have them (a template that has them keeps its own lines)
         template_names = {name for name, _, _ in template_lines}
@@ -8813,7 +8862,7 @@ def generatePriorsFromMetSimJSON(json_path, template_prior="", template_extrapri
             if name not in template_names:
                 parts = splitTopLevelCommas(line)
                 template_lines.append((parts[0], parts[1:], "json with fragmentation_entries"))
-        print("NOTE: fragmentation_entries in the json, speed and noise priors:", ", ".join(
+        print("NOTE: fragmentation_entries in the json, noise priors:", ", ".join(
             next(",".join([n] + r) for n, r, _ in template_lines if n == name) for name in frag_noise_lines))
 
     prior_lines = []
@@ -8822,7 +8871,7 @@ def generatePriorsFromMetSimJSON(json_path, template_prior="", template_extrapri
         if name in in_prior:
             continue
         in_prior.add(name)
-        x0 = json_data.get(name)
+        x0 = None if name in literal_names else json_data.get(name)
         line = _jsonPriorLine(name, rest, x0)
         prior_lines.append(line + (f"\t\t# {comment}" if comment else ""))
 
@@ -8847,14 +8896,15 @@ def generatePriorsFromMetSimJSON(json_path, template_prior="", template_extrapri
     # before their last observed points (e.g. 6 km/s vs 3 km/s of the fit), then the json fit itself is rejected
     if _isPriorNumber(json_data.get("v_kill")) and "v_kill" not in in_prior:
         prior_lines.append(f"v_kill,{_fmtPriorValue(json_data['v_kill'])},fix\t\t# from the json (the run computes it from the data otherwise)")
+    # P_0m of the manual fit: the data magnitudes are converted with the same P_0m as the fit (a .camera file still has priority)
+    if _isPriorNumber(json_data.get("P_0m")) and json_data["P_0m"] > 0 and "P_0m" not in in_prior:
+        prior_lines.append(f"P_0m,{_fmtPriorValue(json_data['P_0m'])},fix\t\t# from the json (same P_0m as the manual fit)")
     if not erosion_on:
         print("NOTE: erosion_on is False in the json, the erosion parameters are not written")
 
     header = [f"# Generated by DynestyMetSim.py from {os.path.abspath(json_path)}",
               f"# on {datetime.datetime.now():%Y-%m-%d %H:%M}, template: {template_prior or 'usual lines of the priors folder'}",
               "# name var, min/sigma/alpha, max/mean/mode, options (see the .prior files in the priors folder)"]
-    if "P_0m" in json_data:
-        header.append(f"# P_0m,{_fmtPriorValue(json_data['P_0m'])},fix\t\t# P_0m of the json, not set: given by the camera/data (uncomment to force it)")
     if not_written:
         header.append("# Same as the run default, not written: " + ", ".join(not_written))
     with open(prior_path, "w") as f:
@@ -9661,35 +9711,38 @@ class autoSetupDynestyFiles:
         noise_wake_prior = np.nan
         fps_prior = np.nan
         P_0m_prior = np.nan
-        # If user gave a valid .prior path, read it once.
+        extraprior_file = self.extraprior_file
+
+        # .prior: given path, else the first one in the folder, else generated from a MetSim fit .json in the
+        # folder of the observation file(s) sharing part of its name, else the default ranges
         if os.path.isfile(self.prior_file):
-            prior_path_noise = self.prior_file
-            lag_noise_prior, lum_noise_prior, noise_wake_prior, fps_prior, P_0m_prior = readSimParams(self.prior_file)
+            prior_path = self.prior_file
         else:
-            # Look for local .prior
             existing_prior_list = [f for f in files if f.endswith(".prior")]
             if existing_prior_list:
-                prior_path_noise = os.path.join(root, existing_prior_list[0])
-                lag_noise_prior, lum_noise_prior, noise_wake_prior, fps_prior, P_0m_prior = readSimParams(prior_path_noise)
+                prior_path = os.path.join(root, existing_prior_list[0])
+                print(f"Take the first Prior file found in the same folder as the observation file: {prior_path}")
+            else:
+                prior_path = ""
+                metsim_json = findMetSimJSON(input_file)
+                if metsim_json:
+                    print(f"No prior file found, generating it from the MetSim fit json found in the folder: {metsim_json}")
+                    try:
+                        prior_path, extraprior_file = generatePriorsFromMetSimJSON(metsim_json,
+                            template_extraprior=self.extraprior_file if os.path.isfile(self.extraprior_file) else "")
+                    except Exception as e:
+                        print(f"WARNING: could not generate the priors from {metsim_json} ({e}), using the default prior ranges")
+                        prior_path, extraprior_file = "", self.extraprior_file
+                else:
+                    print("No prior file or MetSim fit json found, using the default prior ranges")
+
+        if prior_path:
+            lag_noise_prior, lum_noise_prior, noise_wake_prior, fps_prior, P_0m_prior = readSimParams(prior_path)
 
         if not (np.isnan(lag_noise_prior) or np.isnan(lum_noise_prior)):
             print("Found noise in prior file: lag",lag_noise_prior,"m, lum",lum_noise_prior,"J/s")
         if not np.isnan(noise_wake_prior):
             print("Found wake noise in prior file:", noise_wake_prior)
-
-        # If user gave a valid .prior path, read it once.
-        if os.path.isfile(self.prior_file):
-            prior_path = self.prior_file
-        else:
-            # Look for local .prior
-            existing_prior_list = [f for f in files if f.endswith(".prior")]
-            if existing_prior_list:
-                prior_path = os.path.join(root, existing_prior_list[0])
-                # print the prior path has been found
-                print(f"Take the first Prior file found in the same folder as the observation file: {prior_path}")
-            else:
-                # default
-                prior_path = ""
 
         # .camera file: given path (file or folder), else the first one in the folder of the observation file(s)
         first_input = input_file[0] if isinstance(input_file, list) else input_file
@@ -9781,18 +9834,13 @@ class autoSetupDynestyFiles:
             # No .dynesty => create from .pickle base name
             dynesty_file = possible_dynesty
 
-        # If user gave a valid .prior path, read it once.
-        if os.path.isfile(self.prior_file):
-            prior_path = self.prior_file
-            bounds, flags_dict, fixed_values = loadPriorsAndGenerateBounds(observation_instance,self.prior_file)
-        else:
-            bounds, flags_dict, fixed_values = loadPriorsAndGenerateBounds(observation_instance,prior_path)
+        bounds, flags_dict, fixed_values = loadPriorsAndGenerateBounds(observation_instance,prior_path)
 
-        # if given open the extra prior file and append the bounds, flags_dict, fixed_values
-        if os.path.isfile(self.extraprior_file):
-            bounds, flags_dict, fixed_values = appendExtraPriorsToBounds(observation_instance,bounds, flags_dict, fixed_values, file_path=self.extraprior_file)
+        # if given (or generated from the MetSim json) open the extra prior file and append the bounds, flags_dict, fixed_values
+        if os.path.isfile(extraprior_file):
+            bounds, flags_dict, fixed_values = appendExtraPriorsToBounds(observation_instance,bounds, flags_dict, fixed_values, file_path=extraprior_file)
             # if extraprior_file is find then add the path to the prior_path as an array of strings but since is a single file, it will need to be exteded
-            prior_path = [prior_path, self.extraprior_file]
+            prior_path = [prior_path, extraprior_file]
         else:
             # Look for local .extraprior
             existing_extraprior_list = [f for f in files if f.endswith(".extraprior")]

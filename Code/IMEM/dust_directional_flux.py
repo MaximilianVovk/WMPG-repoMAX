@@ -158,12 +158,13 @@ def plot_faces_and_sky(tables: dict[str, pd.DataFrame], sky: dict | None, out: P
     axes = np.atleast_1d(axes)
     ax = axes[0]
     x = np.arange(len(FACES))
-    width = 0.2
+    width = 0.16
     t34, t37 = tables["3p4"], tables["3p7"]
-    ax.bar(x - 1.5*width, t34.loc[FACES, "IMEM2"], width, color="k", label="IMEM2")
-    ax.bar(x - 0.5*width, t34.loc[FACES, "Phobos"], width, color="tab:red", label="Phobos ring, q = 3.4")
-    ax.bar(x + 0.5*width, t37.loc[FACES, "Phobos"], width, color="tab:red", alpha=0.45, hatch="//", label="Phobos ring, q = 3.7")
-    ax.bar(x + 1.5*width, t34.loc[FACES, "Deimos"], width, color="tab:blue", label="Deimos ring, q = 3.4")
+    ax.bar(x - 2*width, t34.loc[FACES, "IMEM2"], width, color="k", label="IMEM2")
+    ax.bar(x - 1*width, t34.loc[FACES, "Phobos"], width, color="tab:red", label="Phobos ring, q = 3.4")
+    ax.bar(x + 0*width, t37.loc[FACES, "Phobos"], width, color="tab:red", alpha=0.45, hatch="//", label="Phobos ring, q = 3.7")
+    ax.bar(x + 1*width, t34.loc[FACES, "Deimos"], width, color="tab:blue", label="Deimos ring, q = 3.4")
+    ax.bar(x + 2*width, t37.loc[FACES, "Deimos"], width, color="tab:blue", alpha=0.45, hatch="//", label="Deimos ring, q = 3.7")
     ax.set_yscale("log")
     ax.set_ylim(1, None)
     ax.set_xticks(x)

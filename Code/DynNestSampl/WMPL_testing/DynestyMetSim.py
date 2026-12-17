@@ -5504,7 +5504,8 @@ class ObservationData:
         lum_noise_prior: [float] Prior estimate for luminosity noise (in mag). 2.5 by default.
         fps_prior: [float] Prior override for FPS. np.nan by default.
         P_0m_prior: [float] Prior override for P_0m (power of zero magnitude, in Watts). np.nan by default.
-        pick_position: [int] Index to pick specific position/station data. 0 by default.
+        pick_position: [float] Pick position in the meteor frame, from 0 (leading edge) to 1 (trailing edge),
+            0.5 for the centroid. 0 by default.
         prior_file_path: [str] Path to a prior file. Empty string by default.
         lum_noise_method: [str] How to estimate noise_lum when not given in the prior file: 'snr' (SNR based,
             invgamma prior), 'scatter' (flat prior between the scatter at the start and end of the light curve)
@@ -5573,7 +5574,8 @@ class ObservationData:
 
         Keyword arguments:
             use_all_cameras: [bool] Flag to use all cameras (i.e. not filtering for specific types). False by default.
-            pick_position: [int] Index to pick specific position/station data. 0 by default.
+            pick_position: [float] Pick position in the meteor frame, from 0 (leading edge) to 1 (trailing
+                edge), 0.5 for the centroid. 0 by default.
             prior_file_path: [str] Path to a prior file. Empty string by default.
             fps_prior: [float] Prior override for FPS. np.nan by default.
             P_0m_prior: [float] Prior override for P_0m (power of zero magnitude, in Watts). np.nan by default.
@@ -7099,7 +7101,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
         only_plot: [bool] Flag to only generate plots and skip the Dynesty run. True by default.
         cores: [int] Number of CPU cores to use. None by default (uses all available).
         pool_MPI: [object] MPI pool object for parallel execution. None by default.
-        pick_position: [int] Index to pick specific position/station data. 0 by default.
+        pick_position: [float] Pick position in the meteor frame, from 0 (leading edge) to 1 (trailing edge),
+            0.5 for the centroid. 0 by default.
         extraprior_file: [str] Path to an extra prior file. Empty string by default.
         save_backup: [bool] Flag to save a backup of the results. True by default.
         sampler: [str] Nested sampling backend, 'dynesty' or 'nautilus'. None (default) uses the sampler of the
@@ -9356,7 +9359,8 @@ class autoSetupDynestyFiles:
             resume: [bool] Flag to resume a previous run. False by default.
             output_dir: [str] Path to the output directory. Empty string by default.
             use_all_cameras: [bool] Flag to use all cameras. False by default.
-            pick_position: [int] Index to pick specific position/station data. 0 by default.
+            pick_position: [float] Pick position in the meteor frame, from 0 (leading edge) to 1 (trailing
+                edge), 0.5 for the centroid. 0 by default.
             extraprior_file: [str] Path to an extra prior file. Empty string by default.
             noise_wake_limit: [int] Threshold for wake noise computation (default -100 m).
             sampler: [str] Nested sampler backend, 'dynesty' or 'nautilus'. Sets the checkpoint file suffix.
@@ -11249,9 +11253,9 @@ if __name__ == "__main__":
         default=r"",
         help="If active update the priors with the posteriors 95CI as new priors and create a new .prior file merging the data from this file.")
 
-    arg_parser.add_argument('--pick_pos', metavar='PICK_POSITION_REAL', type=int, default=0,
-        help="corretion for pick postion in the meteor frame raging from from 0 to 1, " \
-        "for leading edge picks is 0 for the centroid on the entire meteor is 0.5.")
+    arg_parser.add_argument('--pick_pos', metavar='PICK_POSITION_REAL', type=float, default=0.0,
+        help="Pick position in the meteor frame, any value from 0 to 1: 0 for leading edge picks "
+        "(default), 0.5 for the centroid of the entire meteor, 1 for the trailing edge.")
 
     arg_parser.add_argument('--cores', metavar='CORES', type=int, default=None,
         help="Number of cores to use. Default = all available.")
